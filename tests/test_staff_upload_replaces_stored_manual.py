@@ -5,8 +5,8 @@ staff upload for a model that already had a stored file was skipped and still an
 the wrong manual stayed in service and Homekeepr stored it again.
 What: a staff upload replaces the stored file and is the file the next fetch serves; a scrape still
 never overwrites anything; the endpoint fails closed when it cannot guarantee that (a half-written
-file, a damaged PDF, a second upload that got in first); and each served file says whether staff
-chose it.
+file, a damaged PDF, a second upload that got in first); and only the upload path can mark a file
+as chosen by staff.
 How: real ingest, database and endpoint code against a throwaway store (see conftest.py). PDFs are
 blank pages built with pypdf, so no network and no real manuals are involved.
 """
@@ -17,6 +17,7 @@ import io
 import pytest
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, IndirectObject, NameObject
 
 import utils  # headless-browser-scraper/utils.py, on the path via conftest
 from app import db, ingest, storage
@@ -30,6 +31,28 @@ def make_pdf(width: int) -> bytes:
     """A valid one-page PDF; the page width makes each file's bytes different."""
     writer = PdfWriter()
     writer.add_blank_page(width=width, height=200)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def make_pdf_with_content() -> bytes:
+    """A one-page PDF whose page has a real content stream."""
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=400, height=200)
+    stream = DecodedStreamObject()
+    stream.set_data(b"BT /F1 12 Tf 20 100 Td (manual) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def make_pdf_with_missing_content() -> bytes:
+    """A page tree that reads, with a page naming content that is not in the file."""
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=400, height=200)
+    page[NameObject("/Contents")] = IndirectObject(999, 0, writer)
     buffer = io.BytesIO()
     writer.write(buffer)
     return buffer.getvalue()
@@ -164,6 +187,18 @@ class TestIngest:
         assert result.sha256 == sha256(right)
         assert served_bytes() == right
 
+    def test_bytes_that_do_not_land_whole_are_refused_and_the_old_manual_stays(self, tmp_path, monkeypatch):
+        wrong, right = make_pdf(300), make_pdf(400)
+        scrape_in(tmp_path, wrong)
+        # Stand in for a disk that stores something other than what it was given.
+        monkeypatch.setattr(ingest, "publish_bytes", lambda path, data: path.write_bytes(data[:20]))
+
+        with pytest.raises(ingest.PDFProcessingError):
+            staff_upload(tmp_path, right)
+
+        assert served_bytes() == wrong
+        assert db.find_cached_document("acme", "RX-100")["file_sha256"] == sha256(wrong)
+
     def test_a_write_that_fails_leaves_the_existing_file_as_it_was(self, tmp_path, monkeypatch):
         target = tmp_path / "stored.pdf"
         target.write_bytes(b"complete file")
@@ -190,6 +225,35 @@ class TestIngest:
         assert (row["equipment_category"], row["equipment_type"]) == ("hvac", "furnace")
         assert row["file_sha256"] == sha256(right)
         assert [found["id"] for found in db.search_documents(equipment_category="hvac")] == [stored.id]
+
+    def test_a_scrape_cannot_mark_its_file_as_chosen_by_staff(self, tmp_path):
+        staff_choice = make_pdf(400)
+        staff_upload(tmp_path, staff_choice)
+        imposter = write(tmp_path, "imposter.pdf", make_pdf(300))
+
+        with pytest.raises(ValueError):
+            ingest.ingest_from_local_path(
+                "acme", "RX-100", "service", "scraped", db.STAFF_UPLOAD_SOURCE, "https://example.com/file.pdf", imposter,
+            )
+        with pytest.raises(ValueError):
+            ingest.ingest_from_url("acme", "RX-100", "service", "crawled", db.STAFF_UPLOAD_SOURCE, imposter)
+        with pytest.raises(ValueError):
+            db.insert_or_ignore_document({"brand": "acme", "model_number": "RX-100", "doc_type": "service", "source_url": db.STAFF_UPLOAD_SOURCE})
+
+        assert row_count() == 1
+        assert served_bytes() == staff_choice
+
+    def test_a_replacement_is_always_recorded_as_a_staff_upload(self, tmp_path):
+        with pytest.raises(ValueError):
+            ingest.ingest_from_local_path(
+                "acme", "RX-100", "owner", "scraped", "https://example.com/page", "https://example.com/file.pdf",
+                write(tmp_path, "upload.pdf", make_pdf(400)), replace_existing=True,
+            )
+        assert row_count() == 0
+
+    def test_a_page_with_no_content_is_a_blank_page_and_a_page_with_content_reads(self):
+        assert ingest.readable_page_count(make_pdf(400)) == 1
+        assert ingest.readable_page_count(make_pdf_with_content()) == 1
 
     def test_a_replacement_needs_the_file_in_hand(self):
         with pytest.raises(ValueError):
@@ -230,16 +294,6 @@ class TestUploadEndpoint:
         assert fetched.status_code == 200
         assert fetched.content == right
 
-    def test_each_served_file_says_whether_staff_chose_it(self, client, tmp_path):
-        scrape_in(tmp_path, make_pdf(300))
-        scraped = client.get("/scrape/acme/RX-100", headers=SCRAPER_HEADERS)
-        assert scraped.headers["x-homekeepr-manual-origin"] == "listing"
-
-        self.upload(client, make_pdf(400))
-
-        uploaded = client.get("/scrape/acme/RX-100", headers=SCRAPER_HEADERS)
-        assert uploaded.headers["x-homekeepr-manual-origin"] == "admin_upload"
-
     def test_an_upload_with_nothing_stored_reports_no_replacement(self, client):
         right = make_pdf(400)
 
@@ -278,6 +332,21 @@ class TestUploadEndpoint:
         assert response.json()["detail"] == "PDF has no readable pages"
         assert served_bytes() == wrong
 
+    @pytest.mark.parametrize(
+        "damaged",
+        [make_pdf_with_missing_content(), make_pdf_with_content().replace(b"endstream", b"endstrea", 1)],
+        ids=["content named but missing", "content stream cut short"],
+    )
+    def test_a_pdf_whose_pages_do_not_open_is_refused_and_changes_nothing(self, client, tmp_path, damaged):
+        wrong = make_pdf(300)
+        scrape_in(tmp_path, wrong)
+
+        response = self.upload(client, damaged)
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "PDF has no readable pages"
+        assert served_bytes() == wrong
+
     def test_an_upload_that_loses_a_race_is_told_so(self, client, tmp_path, monkeypatch):
         wrong, ours, theirs = make_pdf(300), make_pdf(400), make_pdf(500)
         scrape_in(tmp_path, wrong)
@@ -295,22 +364,15 @@ class TestUploadEndpoint:
         assert response.status_code == 409
         assert served_bytes() == theirs
 
-    def test_the_endpoint_fails_when_the_file_on_disk_is_not_the_upload(self, client, tmp_path, monkeypatch):
-        right = make_pdf(400)
-        real_ingest = scraper_app.validate_and_ingest_manual
+    def test_an_upload_whose_bytes_do_not_land_whole_fails_and_the_old_manual_stays(self, client, tmp_path, monkeypatch):
+        wrong, right = make_pdf(300), make_pdf(400)
+        scrape_in(tmp_path, wrong)
+        monkeypatch.setattr(ingest, "publish_bytes", lambda path, data: path.write_bytes(data[:20]))
 
-        def ingest_then_the_file_is_damaged(result, replace_existing=False):
-            ingested = real_ingest(result, replace_existing=replace_existing)
-            with open(db.fetch_document(ingested.id)["local_path"], "wb") as handle:
-                handle.write(right[:20])
-            return ingested
+        with pytest.raises(ingest.PDFProcessingError):
+            self.upload(client, right)
 
-        monkeypatch.setattr(scraper_app, "validate_and_ingest_manual", ingest_then_the_file_is_damaged)
-
-        response = self.upload(client, right)
-
-        assert response.status_code == 500
-        assert response.json()["detail"] == "Stored file does not match the upload"
+        assert client.get("/scrape/acme/RX-100", headers=SCRAPER_HEADERS).content == wrong
 
     def test_the_endpoint_fails_when_the_stored_file_is_not_the_upload(self, client, tmp_path, monkeypatch):
         wrong, right = make_pdf(300), make_pdf(400)

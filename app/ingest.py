@@ -53,9 +53,23 @@ def file_sha256(path) -> Optional[str]:
 
 
 def readable_page_count(pdf_bytes: bytes) -> int:
-    """Pages a PDF reader can open, or 0 when the file cannot be read as a PDF at all."""
+    """Pages in a PDF whose every page opens, or 0 when the file is cut off or damaged.
+
+    Opening means the page list reads and each page's declared content can be loaded. A page with
+    no content at all is a blank page and is fine. A page that names content which is missing or
+    cannot be loaded is damage: the page tree of a cut-off file often still reads.
+    """
     try:
-        return len(PdfReader(io.BytesIO(pdf_bytes)).pages)
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        pages = len(reader.pages)
+        for page in reader.pages:
+            if "/Contents" not in page:
+                continue
+            contents = page.get_contents()
+            if contents is None:
+                return 0
+            contents.get_data()
+        return pages
     except Exception:
         return 0
 
@@ -101,6 +115,12 @@ def _english_present(text: str) -> bool:
 
 # Added to distinguish between ingesting from a web url and from disk as they are different workflows.
 def ingest_from_local_path(brand: str, model_number: str, doc_type: str, title: str, source_url: str, file_url: str, local_path: str, equipment_category: str = "appliance", equipment_type: str = "unknown", replace_existing: bool = False) -> IngestResult:
+    # Security boundary: replacing and the staff marker go together. The marker decides which file a
+    # model is served, so nothing but the authenticated upload path may store it, and a replacement
+    # is always recorded as a staff choice.
+    if replace_existing != (source_url == db.STAFF_UPLOAD_SOURCE):
+        raise ValueError("replace_existing and the staff upload source must be used together")
+
     # Check if we already have this document (by brand, model, doc_type)
     existing = db.get_db().execute("SELECT id, file_sha256, pages, size_bytes, english_present FROM documents WHERE brand = ? AND model_number = ? AND doc_type = ?", (brand.lower(), model_number, doc_type)).fetchone()
     # Business rule: a scraped file never overwrites a stored one. Only a staff upload
@@ -165,6 +185,10 @@ def ingest_from_local_path(brand: str, model_number: str, doc_type: str, title: 
 
 
 def ingest_from_url(brand: str, model_number: str, doc_type: str, title: str, source_url: str, file_url: str, equipment_category: str = "appliance", equipment_type: str = "unknown") -> IngestResult:
+    # Security boundary: a fetched file is never a staff choice (see ingest_from_local_path).
+    if source_url == db.STAFF_UPLOAD_SOURCE:
+        raise ValueError("the staff upload source is reserved for staff uploads")
+
     # Check if we already have this document (by brand, model, doc_type)
     existing = db.get_db().execute("SELECT id, file_sha256, pages, size_bytes, english_present FROM documents WHERE brand = ? AND model_number = ? AND doc_type = ?", (brand.lower(), model_number, doc_type)).fetchone()
     if existing:

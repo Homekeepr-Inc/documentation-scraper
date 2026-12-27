@@ -151,6 +151,12 @@ def init_db() -> None:
 
 
 def insert_or_ignore_document(doc: Dict[str, Any]) -> Optional[int]:
+    # Security boundary: the staff marker decides which file is served for a model, so only the
+    # authenticated upload path (replace_or_insert_document) may write it. A scraped or crawled
+    # item that carries it is refused rather than stored as a staff choice.
+    if doc.get("source_url") == STAFF_UPLOAD_SOURCE:
+        raise ValueError("source_url 'admin_upload' is reserved for staff uploads")
+
     def _insert():
         conn = get_db()
         cur = conn.cursor()
