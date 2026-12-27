@@ -1,13 +1,25 @@
+"""SQLite store for the manuals the scraper has collected.
+
+Why: every fetch for a brand and model is answered from this table when a file is already stored,
+so what is stored here decides which PDF Homekeepr receives for an appliance.
+How: one row per (brand, model_number, doc_type). Scraped files are inserted once and never
+overwritten. A file uploaded by staff is the exception: it replaces the stored row of its type and
+is the file served for that brand and model from then on.
+"""
+
 import sqlite3
 import time
 import random
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .config import DB_PATH
 from .logging_config import get_logger
 
 logger = get_logger("database")
+
+# source_url of a row written by the admin upload endpoint. The lookup below keys on it.
+STAFF_UPLOAD_SOURCE = "admin_upload"
 
 
 def _retry_on_busy(func, max_retries=5, base_delay=0.1):
@@ -170,6 +182,75 @@ def update_document(doc_id: int, fields: Dict[str, Any]) -> None:
         conn.close()
 
     _retry_on_busy(_update)
+
+
+def replace_or_insert_document(doc: Dict[str, Any]) -> Tuple[int, Optional[Dict[str, Any]]]:
+    """Stores `doc` as the row for its brand, model and doc_type, overwriting a row already there.
+
+    Used only for staff uploads. Returns the row id and, when a row was overwritten, the id, file
+    hash, source and title it held before. The previous PDF stays on disk; only the row changes.
+    """
+    columns = list(doc.keys())
+
+    def _replace():
+        conn = get_db()
+        try:
+            # Invariant: one writer at a time. BEGIN IMMEDIATE takes the write lock before the read,
+            # so two uploads for one model cannot both see "no row" and then collide on the insert.
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id, file_sha256, source_url, title FROM documents "
+                "WHERE brand = :brand AND model_number = :model_number AND doc_type = :doc_type",
+                doc,
+            ).fetchone()
+            if row is None:
+                placeholders = ",".join(f":{column}" for column in columns)
+                cur = conn.execute(
+                    f"INSERT INTO documents ({','.join(columns)}) VALUES ({placeholders})", doc
+                )
+                doc_id = int(cur.lastrowid)
+                previous = None
+            else:
+                doc_id = int(row["id"])
+                previous = dict(row)
+                assignments = ", ".join(f"{column} = :{column}" for column in columns)
+                conn.execute(
+                    f"UPDATE documents SET {assignments} WHERE id = :_row_id",
+                    {**doc, "_row_id": doc_id},
+                )
+            conn.commit()
+            return doc_id, previous
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    return _retry_on_busy(_replace)
+
+
+def find_cached_local_path(brand: str, model_number: str) -> Optional[str]:
+    """Returns the stored PDF path served for a brand and model, or None when nothing is stored.
+
+    Business rule: a file uploaded by staff wins over anything scraped. Without one, the choice is
+    the same single-row lookup as before, so models with no staff upload are served as they were.
+    """
+    conn = get_db()
+    try:
+        row = conn.execute(
+            "SELECT local_path FROM documents WHERE brand = ? AND model_number = ? "
+            "AND source_url = ? AND local_path IS NOT NULL ORDER BY id DESC LIMIT 1",
+            (brand, model_number, STAFF_UPLOAD_SOURCE),
+        ).fetchone()
+        if row is None:
+            row = conn.execute(
+                "SELECT local_path FROM documents WHERE brand = ? AND model_number = ? "
+                "AND local_path IS NOT NULL LIMIT 1",
+                (brand, model_number),
+            ).fetchone()
+        return row["local_path"] if row else None
+    finally:
+        conn.close()
 
 
 def fetch_document(doc_id: int) -> Optional[Dict[str, Any]]:

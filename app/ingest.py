@@ -1,3 +1,11 @@
+"""Stores a manual PDF and its catalog row.
+
+Why: a stored file is what every later fetch for that brand and model receives.
+How: a scraped file is stored once; a second file for the same brand, model and type is skipped so
+repeat scrapes cost nothing. A file uploaded by staff sets `replace_existing`, which overwrites the
+stored row instead: staff use it to correct a manual the scraper got wrong.
+"""
+
 import gzip
 import hashlib
 import io
@@ -27,6 +35,8 @@ class IngestResult:
     pages: int
     size_bytes: int
     english_present: bool
+    # Hash of the file this upload replaced. None when nothing was stored or the bytes were the same.
+    previous_sha256: Optional[str] = None
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -59,10 +69,12 @@ def _english_present(text: str) -> bool:
         return False
 
 # Added to distinguish between ingesting from a web url and from disk as they are different workflows.
-def ingest_from_local_path(brand: str, model_number: str, doc_type: str, title: str, source_url: str, file_url: str, local_path: str, equipment_category: str = "appliance", equipment_type: str = "unknown") -> IngestResult:
+def ingest_from_local_path(brand: str, model_number: str, doc_type: str, title: str, source_url: str, file_url: str, local_path: str, equipment_category: str = "appliance", equipment_type: str = "unknown", replace_existing: bool = False) -> IngestResult:
     # Check if we already have this document (by brand, model, doc_type)
     existing = db.get_db().execute("SELECT id, file_sha256, pages, size_bytes, english_present FROM documents WHERE brand = ? AND model_number = ? AND doc_type = ?", (brand.lower(), model_number, doc_type)).fetchone()
-    if existing:
+    # Business rule: a scraped file never overwrites a stored one. Only a staff upload
+    # (replace_existing) goes on to replace it.
+    if existing and not replace_existing:
         logger.info(f"Skipping duplicate document: {brand} {model_number} {doc_type}")
         return IngestResult(id=existing[0], sha256=existing[1], pages=existing[2], size_bytes=existing[3], english_present=bool(existing[4]))
     
@@ -109,6 +121,17 @@ def ingest_from_local_path(brand: str, model_number: str, doc_type: str, title: 
         "ingested_at": now,
         "last_seen_at": now,
     }
+
+    if replace_existing:
+        doc_id, previous = db.replace_or_insert_document(doc)
+        previous_sha256 = None
+        if previous is not None and previous["file_sha256"] != sha:
+            previous_sha256 = previous["file_sha256"]
+            logger.info(
+                f"Replaced stored document {doc_id} for {brand} {model_number} {doc_type}: "
+                f"was sha256 {previous['file_sha256']} from {previous['source_url']}, now sha256 {sha}"
+            )
+        return IngestResult(id=doc_id, sha256=sha, pages=pages, size_bytes=size_bytes, english_present=english, previous_sha256=previous_sha256)
 
     doc_id = db.insert_or_ignore_document(doc)
     return IngestResult(id=doc_id, sha256=sha, pages=pages, size_bytes=size_bytes, english_present=english)

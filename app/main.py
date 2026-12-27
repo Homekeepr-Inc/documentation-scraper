@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import sys
 import os
@@ -12,7 +13,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, HTMLResponse
 from fastapi.templating import Jinja2Templates
 from starlette.responses import JSONResponse
 
-from .db import init_db, fetch_document, search_documents, get_db
+from .db import STAFF_UPLOAD_SOURCE, find_cached_local_path, init_db, fetch_document, search_documents, get_db
 from .logging_config import setup_logging
 from .storage import ensure_no_traversal, is_within_blob_root, sanitize_path_segment
 
@@ -165,9 +166,13 @@ def health() -> dict:
 
 @app.post("/ingest/{brand}/{model:path}")
 async def ingest_manual_upload(brand: str, model: str, request: Request, file: UploadFile = File(...)):
-    """Accept a PDF upload from the admin portal and insert it into the scraper's
-    SQLite database. The next GET /scrape/{brand}/{model} call will find it in
-    the cache and return it immediately — no web scraping needed.
+    """Accept a PDF upload from the admin portal and store it as the file for this
+    brand and model. The next GET /scrape/{brand}/{model} call returns it from the
+    cache — no web scraping needed.
+
+    A staff upload replaces a file already stored for the brand and model. Staff use
+    it to correct a manual the scraper got wrong, so keeping the old file and
+    answering "ok" (the behaviour before) left the wrong manual in service.
 
     Auth: requires X-Homekeepr-Ingest header with the SCRAPER_INGEST_SECRET.
     This is separate from the general X-Homekeepr-Scraper secret.
@@ -222,14 +227,21 @@ async def ingest_manual_upload(brand: str, model: str, request: Request, file: U
             "model_number": normalized_model,
             "doc_type": "owner",
             "title": f"{brand} {normalized_model} Owner's Manual (admin upload)",
-            "source_url": "admin_upload",
-            "file_url": "admin_upload",
+            "source_url": STAFF_UPLOAD_SOURCE,
+            "file_url": STAFF_UPLOAD_SOURCE,
             "local_path": temp_pdf_path,
         }
 
-        ingest_result = validate_and_ingest_manual(result_dict)
+        ingest_result = validate_and_ingest_manual(result_dict, replace_existing=True)
         if not ingest_result or not ingest_result.id:
             raise HTTPException(status_code=500, detail="Failed to ingest document")
+
+        # Invariant: "ok" means the uploaded bytes are what the next fetch serves. Fail closed
+        # otherwise, so the admin portal never resumes a job against another file.
+        uploaded_sha256 = hashlib.sha256(contents).hexdigest()
+        if ingest_result.sha256 != uploaded_sha256:
+            logger.error("Admin ingest stored a different file for %s %s", brand, normalized_model)
+            raise HTTPException(status_code=500, detail="Stored file does not match the upload")
 
         # Verify the resolved storage path is under BLOB_ROOT (A03 defense in depth)
         doc = fetch_document(ingest_result.id)
@@ -238,7 +250,15 @@ async def ingest_manual_upload(brand: str, model: str, request: Request, file: U
                 logger.error("Path traversal detected: %s is outside BLOB_ROOT", doc["local_path"])
                 raise HTTPException(status_code=400, detail="Invalid path")
 
-        logger.info(f"Admin ingest: brand={brand} model={normalized_model} doc_id={ingest_result.id}")
+        if not doc or find_cached_local_path(brand, normalized_model) != doc.get("local_path"):
+            logger.error("Admin ingest is not the file served for %s %s", brand, normalized_model)
+            raise HTTPException(status_code=500, detail="Upload stored but not served for this model")
+
+        replaced_existing = ingest_result.previous_sha256 is not None
+        logger.info(
+            f"Admin ingest: brand={brand} model={normalized_model} doc_id={ingest_result.id} "
+            f"replaced_existing={replaced_existing}"
+        )
 
         return JSONResponse(content={
             "id": ingest_result.id,
@@ -246,6 +266,8 @@ async def ingest_manual_upload(brand: str, model: str, request: Request, file: U
             "pages": ingest_result.pages,
             "size_bytes": ingest_result.size_bytes,
             "english_present": ingest_result.english_present,
+            "replaced_existing": replaced_existing,
+            "previous_sha256": ingest_result.previous_sha256,
         })
 
     finally:
@@ -340,19 +362,9 @@ def get_document_text(doc_id: int):
 
 
 def _get_cached_local_path(brand: str, normalized_model: str) -> Optional[str]:
-    from .db import get_db
-
-    doc = (
-        get_db()
-        .execute(
-            "SELECT id, local_path FROM documents WHERE brand = ? AND model_number = ? AND local_path IS NOT NULL LIMIT 1",
-            (brand, normalized_model),
-        )
-        .fetchone()
-    )
-    if doc:
-        path = doc[1]
-        if path and is_within_blob_root(path):
+    path = find_cached_local_path(brand, normalized_model)
+    if path:
+        if is_within_blob_root(path):
             return path
         logger.error("Refusing cached path outside BLOB_ROOT: %s", path)
     return None

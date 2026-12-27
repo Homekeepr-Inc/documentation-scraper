@@ -189,6 +189,17 @@ python3 scripts/cli.py stats                            # Show statistics
 - **Document classification**: Auto-detect owner/service/tech_sheet/install/wiring/spec
 - **Storage**: Hierarchical filesystem + compressed text + SQLite metadata
 
+#### Staff uploads (`POST /ingest/{brand}/{model}`)
+
+The Homekeepr admin portal uploads a PDF here when staff supply a manual by hand.
+
+- A scraped file is stored once and never overwritten by a later scrape.
+- A staff upload **replaces** the file stored for that brand and model, and `GET /scrape/{brand}/{model}` serves it from then on, ahead of any other document type stored for the model. This is how a wrong manual is corrected.
+- The response includes `replaced_existing` and `previous_sha256`. The endpoint returns 500 if the stored file is not the uploaded file or would not be the one served, so "ok" always means the next fetch returns the upload.
+- The replaced PDF stays on disk under its own hash; only the catalog row changes.
+
+Tests: `pip install -r requirements.txt -r requirements-dev.txt`, then `python -m pytest tests`. They run offline against a throwaway database.
+
 ### 3. Search & Retrieval
 
 - **Full-text search**: SQLite FTS5 on extracted text
