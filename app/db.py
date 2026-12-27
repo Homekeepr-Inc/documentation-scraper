@@ -184,11 +184,17 @@ def update_document(doc_id: int, fields: Dict[str, Any]) -> None:
     _retry_on_busy(_update)
 
 
+# A staff upload says which file is right, not what kind of equipment it is. The classification a
+# scraper or crawler recorded for the model survives a replacement.
+KEPT_ON_REPLACE = ("equipment_category", "equipment_type")
+
+
 def replace_or_insert_document(doc: Dict[str, Any]) -> Tuple[int, Optional[Dict[str, Any]]]:
     """Stores `doc` as the row for its brand, model and doc_type, overwriting a row already there.
 
     Used only for staff uploads. Returns the row id and, when a row was overwritten, the id, file
-    hash, source and title it held before. The previous PDF stays on disk; only the row changes.
+    hash, source and title it held before. The previous PDF stays on disk; only the row changes,
+    and the columns in KEPT_ON_REPLACE keep their stored values.
     """
     columns = list(doc.keys())
 
@@ -213,7 +219,9 @@ def replace_or_insert_document(doc: Dict[str, Any]) -> Tuple[int, Optional[Dict[
             else:
                 doc_id = int(row["id"])
                 previous = dict(row)
-                assignments = ", ".join(f"{column} = :{column}" for column in columns)
+                assignments = ", ".join(
+                    f"{column} = :{column}" for column in columns if column not in KEPT_ON_REPLACE
+                )
                 conn.execute(
                     f"UPDATE documents SET {assignments} WHERE id = :_row_id",
                     {**doc, "_row_id": doc_id},
@@ -229,26 +237,27 @@ def replace_or_insert_document(doc: Dict[str, Any]) -> Tuple[int, Optional[Dict[
     return _retry_on_busy(_replace)
 
 
-def find_cached_local_path(brand: str, model_number: str) -> Optional[str]:
-    """Returns the stored PDF path served for a brand and model, or None when nothing is stored.
+def find_cached_document(brand: str, model_number: str) -> Optional[Dict[str, Any]]:
+    """Returns the stored document served for a brand and model, or None when nothing is stored.
 
+    The row carries id, local_path, file_sha256 and source_url.
     Business rule: a file uploaded by staff wins over anything scraped. Without one, the choice is
     the same single-row lookup as before, so models with no staff upload are served as they were.
     """
     conn = get_db()
     try:
         row = conn.execute(
-            "SELECT local_path FROM documents WHERE brand = ? AND model_number = ? "
+            "SELECT id, local_path, file_sha256, source_url FROM documents WHERE brand = ? AND model_number = ? "
             "AND source_url = ? AND local_path IS NOT NULL ORDER BY id DESC LIMIT 1",
             (brand, model_number, STAFF_UPLOAD_SOURCE),
         ).fetchone()
         if row is None:
             row = conn.execute(
-                "SELECT local_path FROM documents WHERE brand = ? AND model_number = ? "
+                "SELECT id, local_path, file_sha256, source_url FROM documents WHERE brand = ? AND model_number = ? "
                 "AND local_path IS NOT NULL LIMIT 1",
                 (brand, model_number),
             ).fetchone()
-        return row["local_path"] if row else None
+        return dict(row) if row else None
     finally:
         conn.close()
 

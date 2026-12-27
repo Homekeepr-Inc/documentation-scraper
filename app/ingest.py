@@ -20,7 +20,7 @@ from langdetect import detect, DetectorFactory
 from pypdf import PdfReader 
 
 from . import db
-from .storage import paths_for
+from .storage import paths_for, publish_bytes
 from .logging_config import get_logger
 from .exceptions import PDFProcessingError, NetworkTimeoutError
 
@@ -41,6 +41,37 @@ class IngestResult:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def file_sha256(path) -> Optional[str]:
+    """Hash of the file at `path`, or None when it is missing or cannot be read."""
+    try:
+        with open(path, "rb") as handle:
+            return _sha256_bytes(handle.read())
+    except OSError:
+        return None
+
+
+def readable_page_count(pdf_bytes: bytes) -> int:
+    """Pages a PDF reader can open, or 0 when the file cannot be read as a PDF at all."""
+    try:
+        return len(PdfReader(io.BytesIO(pdf_bytes)).pages)
+    except Exception:
+        return 0
+
+
+def _store_files(pdf_path, text_path, pdf_bytes: bytes, sha: str, text: str) -> None:
+    """Puts the PDF and its extracted text on disk, whole or not at all.
+
+    Invariant: a file at a hash-named path holds exactly the bytes of that hash. A file there with
+    other contents is the remains of an interrupted write, so it is rewritten instead of trusted.
+    """
+    if file_sha256(pdf_path) != sha:
+        publish_bytes(pdf_path, pdf_bytes)
+    if file_sha256(pdf_path) != sha:
+        raise PDFProcessingError(f"Stored PDF at {pdf_path} does not match its hash")
+    if text:
+        publish_bytes(text_path, gzip.compress(text.encode("utf-8")))
 
 
 def _extract_text_and_pages(pdf_bytes: bytes) -> Tuple[str, int]:
@@ -89,11 +120,7 @@ def ingest_from_local_path(brand: str, model_number: str, doc_type: str, title: 
     english = _english_present(text)
 
     pdf_path, text_path = paths_for(brand, model_number, doc_type, sha, equipment_category)
-    if not pdf_path.exists():
-        pdf_path.write_bytes(pdf_bytes)
-    if text:
-        with gzip.open(text_path, "wt", encoding="utf-8") as f:
-            f.write(text)
+    _store_files(pdf_path, text_path, pdf_bytes, sha, text)
 
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -168,11 +195,7 @@ def ingest_from_url(brand: str, model_number: str, doc_type: str, title: str, so
     english = _english_present(text)
 
     pdf_path, text_path = paths_for(brand, model_number, doc_type, sha, equipment_category)
-    if not pdf_path.exists():
-        pdf_path.write_bytes(pdf_bytes)
-    if text:
-        with gzip.open(text_path, "wt", encoding="utf-8") as f:
-            f.write(text)
+    _store_files(pdf_path, text_path, pdf_bytes, sha, text)
 
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 

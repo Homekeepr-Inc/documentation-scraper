@@ -13,7 +13,8 @@ from fastapi.responses import FileResponse, PlainTextResponse, HTMLResponse
 from fastapi.templating import Jinja2Templates
 from starlette.responses import JSONResponse
 
-from .db import STAFF_UPLOAD_SOURCE, find_cached_local_path, init_db, fetch_document, search_documents, get_db
+from .db import STAFF_UPLOAD_SOURCE, find_cached_document, init_db, fetch_document, search_documents, get_db
+from .ingest import file_sha256, readable_page_count
 from .logging_config import setup_logging
 from .storage import ensure_no_traversal, is_within_blob_root, sanitize_path_segment
 
@@ -67,6 +68,13 @@ if not SCRAPER_INGEST_SECRET:
 
 # Max upload size for manual ingest (50MB)
 MAX_INGEST_SIZE = 50 * 1024 * 1024
+
+# Tells the Temporal worker where a served PDF came from: "admin_upload" when staff chose the file,
+# "listing" when a scraper found it. The worker reads it as x-homekeepr-manual-origin
+# (temporal-workers/src/manualMatch/gate.ts) and treats a staff-chosen file as a person's decision.
+MANUAL_ORIGIN_HEADER = "X-Homekeepr-Manual-Origin"
+MANUAL_ORIGIN_STAFF = "admin_upload"
+MANUAL_ORIGIN_SCRAPED = "listing"
 
 # Toggle to enable/disable SerpApi globally. Default to enabled.
 SERPAPI_ENABLED = os.getenv("SERPAPI_ENABLED", "true").strip().lower() not in {"false", "0", "no", ""}
@@ -174,6 +182,10 @@ async def ingest_manual_upload(brand: str, model: str, request: Request, file: U
     it to correct a manual the scraper got wrong, so keeping the old file and
     answering "ok" (the behaviour before) left the wrong manual in service.
 
+    200 means this upload is the file being served when the request finished. A later
+    upload for the same model replaces it in turn. Two uploads racing for one model:
+    the one that lost gets 409, never 200.
+
     Auth: requires X-Homekeepr-Ingest header with the SCRAPER_INGEST_SECRET.
     This is separate from the general X-Homekeepr-Scraper secret.
     """
@@ -214,6 +226,11 @@ async def ingest_manual_upload(brand: str, model: str, request: Request, file: U
     if not contents[:5].startswith(b'%PDF-'):
         raise HTTPException(status_code=400, detail="Invalid PDF file")
 
+    # Business rule: a replacement can displace a working manual, so it must open as a PDF with
+    # at least one page. A cut-off or damaged file is refused before anything is stored.
+    if readable_page_count(contents) < 1:
+        raise HTTPException(status_code=400, detail="PDF has no readable pages")
+
     # Write to temp file for the existing ingestion pipeline
     temp_dir = None
     try:
@@ -243,16 +260,26 @@ async def ingest_manual_upload(brand: str, model: str, request: Request, file: U
             logger.error("Admin ingest stored a different file for %s %s", brand, normalized_model)
             raise HTTPException(status_code=500, detail="Stored file does not match the upload")
 
-        # Verify the resolved storage path is under BLOB_ROOT (A03 defense in depth)
-        doc = fetch_document(ingest_result.id)
-        if doc and doc.get("local_path"):
-            if not is_within_blob_root(doc["local_path"]):
-                logger.error("Path traversal detected: %s is outside BLOB_ROOT", doc["local_path"])
-                raise HTTPException(status_code=400, detail="Invalid path")
-
-        if not doc or find_cached_local_path(brand, normalized_model) != doc.get("local_path"):
-            logger.error("Admin ingest is not the file served for %s %s", brand, normalized_model)
+        # Read back what a fetch would be served now, not what this request believes it wrote.
+        served = find_cached_document(brand, normalized_model)
+        if served is None:
+            logger.error("Admin ingest left nothing to serve for %s %s", brand, normalized_model)
             raise HTTPException(status_code=500, detail="Upload stored but not served for this model")
+
+        # Verify the resolved storage path is under BLOB_ROOT (A03 defense in depth)
+        if not is_within_blob_root(served["local_path"]):
+            logger.error("Path traversal detected: %s is outside BLOB_ROOT", served["local_path"])
+            raise HTTPException(status_code=400, detail="Invalid path")
+
+        # Another staff upload for this model committed after ours. It won; say so.
+        if served["id"] != ingest_result.id or served["file_sha256"] != uploaded_sha256:
+            logger.warning("Admin ingest for %s %s was replaced by another upload", brand, normalized_model)
+            raise HTTPException(status_code=409, detail="Another upload for this model replaced this one")
+
+        # The row names our hash; make sure the bytes on disk are those bytes.
+        if file_sha256(served["local_path"]) != uploaded_sha256:
+            logger.error("Admin ingest file on disk is not the upload for %s %s", brand, normalized_model)
+            raise HTTPException(status_code=500, detail="Stored file does not match the upload")
 
         replaced_existing = ingest_result.previous_sha256 is not None
         logger.info(
@@ -361,13 +388,19 @@ def get_document_text(doc_id: int):
     raise HTTPException(status_code=404, detail="Text not available")
 
 
-def _get_cached_local_path(brand: str, normalized_model: str) -> Optional[str]:
-    path = find_cached_local_path(brand, normalized_model)
-    if path:
-        if is_within_blob_root(path):
-            return path
-        logger.error("Refusing cached path outside BLOB_ROOT: %s", path)
+def _get_cached_document(brand: str, normalized_model: str) -> Optional[dict]:
+    doc = find_cached_document(brand, normalized_model)
+    if doc:
+        if is_within_blob_root(doc["local_path"]):
+            return doc
+        logger.error("Refusing cached path outside BLOB_ROOT: %s", doc["local_path"])
     return None
+
+
+def _manual_origin(doc: Optional[dict]) -> str:
+    if doc and doc["source_url"] == STAFF_UPLOAD_SOURCE:
+        return MANUAL_ORIGIN_STAFF
+    return MANUAL_ORIGIN_SCRAPED
 
 
 def _scrape_manual(brand: str, model: str):
@@ -425,9 +458,9 @@ def _scrape_manual(brand: str, model: str):
 
 def _ingest_and_get_local_path(brand: str, normalized_model: str, scrape_payload: dict) -> str:
     """Ingests the scraped manual and returns the local PDF path."""
-    cached = _get_cached_local_path(brand, normalized_model)
+    cached = _get_cached_document(brand, normalized_model)
     if cached:
-        return cached
+        return cached["local_path"]
 
     result = scrape_payload["data"]
     brand_supported = scrape_payload["brand_supported"]
@@ -506,10 +539,10 @@ def scrape_brand_model(brand: str, model: str, request: Request):
         normalized_model = sanitize_path_segment(normalize_model(model), allow_spaces=True)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid brand or model")
-    cached_path = _get_cached_local_path(brand, normalized_model)
-    if cached_path:
+    cached = _get_cached_document(brand, normalized_model)
+    if cached:
         logger.info(f"[{req_id}] Found cached document")
-        return FileResponse(cached_path, media_type="application/pdf")
+        return FileResponse(cached["local_path"], media_type="application/pdf", headers={MANUAL_ORIGIN_HEADER: _manual_origin(cached)})
 
     logger.info(f"[{req_id}] Attempting to acquire semaphore (active={MAX_CONCURRENT_SCRAPES - _scrape_semaphore._value})")
     if not _scrape_semaphore.acquire(blocking=True, timeout=60):
@@ -536,7 +569,11 @@ def scrape_brand_model(brand: str, model: str, request: Request):
     logger.info(f"[{req_id}] Ingestion result received: {status}")
     
     if status == "ok" and path:
-        return FileResponse(path, media_type="application/pdf")
+        # Usually the file a scraper just found. A staff upload can land while the scrape runs and be
+        # the path returned, so the origin is read from the stored row rather than assumed.
+        served = _get_cached_document(brand, normalized_model)
+        origin = _manual_origin(served if served and served["local_path"] == path else None)
+        return FileResponse(path, media_type="application/pdf", headers={MANUAL_ORIGIN_HEADER: origin})
 
     if isinstance(exc, HTTPException):
         raise exc

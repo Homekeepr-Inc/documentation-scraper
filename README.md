@@ -195,8 +195,12 @@ The Homekeepr admin portal uploads a PDF here when staff supply a manual by hand
 
 - A scraped file is stored once and never overwritten by a later scrape.
 - A staff upload **replaces** the file stored for that brand and model, and `GET /scrape/{brand}/{model}` serves it from then on, ahead of any other document type stored for the model. This is how a wrong manual is corrected.
-- The response includes `replaced_existing` and `previous_sha256`. The endpoint returns 500 if the stored file is not the uploaded file or would not be the one served, so "ok" always means the next fetch returns the upload.
-- The replaced PDF stays on disk under its own hash; only the catalog row changes.
+- The upload must open as a PDF with at least one page (400 otherwise), because it can displace a working manual.
+- The response includes `replaced_existing` and `previous_sha256`. 200 means the upload was the file being served when the request finished: the endpoint reads the stored row and the bytes on disk back before answering. It returns 409 if another upload for the same model got in after it, and 500 if the stored file is not the uploaded file.
+- The replaced PDF stays on disk under its own hash; only the catalog row changes. The model's equipment category and type are kept.
+- Files are written to a temporary name and renamed into place, so an interrupted write never leaves a partial PDF at a served path.
+- `GET /scrape/{brand}/{model}` sets `X-Homekeepr-Manual-Origin` to `admin_upload` when the file served was chosen by staff and to `listing` otherwise. The Temporal worker's manual matching reads it.
+- Deploys run old and new app containers side by side for a few minutes. Make corrections after a deploy has finished, not during one.
 
 Tests: `pip install -r requirements.txt -r requirements-dev.txt`, then `python -m pytest tests`. They run offline against a throwaway database.
 

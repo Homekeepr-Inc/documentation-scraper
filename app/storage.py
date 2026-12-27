@@ -1,6 +1,8 @@
 from pathlib import Path
 from typing import Tuple
+import os
 import re
+import uuid
 
 from .config import BLOB_ROOT
 from .logging_config import get_logger
@@ -48,6 +50,24 @@ def is_within_blob_root(path_str: str) -> bool:
 
 def ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
+
+
+def publish_bytes(path: Path, data: bytes) -> None:
+    """Writes `data` to `path` so a reader sees the old file or the whole new one, never part of one.
+
+    The bytes go to a temporary file beside the target and are renamed into place. A crash or a full
+    disk mid-write leaves the target as it was.
+    """
+    temp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(temp_path, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
 
 
 def paths_for(brand: str, model_number: str, doc_type: str, sha256: str, equipment_category: str = "appliance") -> Tuple[Path, Path]:

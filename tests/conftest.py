@@ -4,10 +4,11 @@ Why: the app reads its database path, file store and header values from the envi
 modules are first imported, so tests must set them before any app import or they would touch the
 real data directory.
 How: everything points at one throwaway directory per test run, and every test starts with an
-empty documents table.
+empty documents table and an empty file store.
 """
 
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -45,6 +46,8 @@ def _empty_store():
     conn.execute("DELETE FROM documents")
     conn.commit()
     conn.close()
+    # Stored files are named by hash, so one left behind would be reused by the next test.
+    shutil.rmtree(os.environ["BLOB_ROOT"], ignore_errors=True)
     yield
 
 
