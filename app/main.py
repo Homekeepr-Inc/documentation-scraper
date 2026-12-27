@@ -5,6 +5,7 @@ import os
 import shutil
 import tempfile
 import threading
+from pathlib import Path
 from queue import Queue
 from typing import Optional, Tuple
 
@@ -13,10 +14,13 @@ from fastapi.responses import FileResponse, PlainTextResponse, HTMLResponse
 from fastapi.templating import Jinja2Templates
 from starlette.responses import JSONResponse
 
-from .db import STAFF_UPLOAD_SOURCE, find_cached_document, init_db, fetch_document, search_documents, get_db
-from .ingest import readable_page_count
+from .db import (
+    STAFF_UPLOAD_SOURCE, find_cached_document, init_db, fetch_document, search_documents,
+    get_db, restore_previous_document,
+)
+from .ingest import IngestResult, StagedUploadMismatch, ValidatedUpload, file_sha256, readable_page_count
 from .logging_config import setup_logging
-from .storage import ensure_no_traversal, is_within_blob_root, sanitize_path_segment
+from .storage import ensure_no_traversal, is_within_blob_root, publish_bytes, sanitize_path_segment
 
 # Filter out /health requests from uvicorn access logs
 class EndpointFilter(logging.Filter):
@@ -165,6 +169,49 @@ def health() -> dict:
     return {"status": "ok"}
 
 
+def _verify_staff_upload(
+    brand: str, model: str, result: IngestResult, upload: ValidatedUpload, contents: bytes,
+) -> None:
+    """Verify the selected bytes after commit, then check that this upload is still selected."""
+    write = result.staff_write
+    if write is None:
+        raise HTTPException(status_code=500, detail="Stored file does not match the upload")
+
+    def check_selection() -> None:
+        selected = find_cached_document(brand, model)
+        if not selected or not selected.get("upload_id"):
+            raise HTTPException(status_code=500, detail="Upload stored but not served for this model")
+        if selected["upload_id"] != write.upload_id:
+            raise HTTPException(status_code=409, detail="Another upload for this model replaced this one")
+        if (
+            selected["id"] != result.id
+            or selected["file_sha256"] != upload.sha256
+            or selected["local_path"] != write.local_path
+            or result.sha256 != upload.sha256
+        ):
+            raise HTTPException(status_code=500, detail="Stored file does not match the upload")
+
+    damaged = False
+    try:
+        check_selection()
+        if not is_within_blob_root(write.local_path):
+            raise HTTPException(status_code=400, detail="Invalid path")
+        damaged = file_sha256(write.local_path) != upload.sha256
+        check_selection()
+        if damaged:
+            raise HTTPException(status_code=500, detail="Stored file does not match the upload")
+    except Exception:
+        restored = restore_previous_document(write)
+        # An identical re-upload can share its predecessor's hash path. In that case restoring
+        # the row alone would still leave the old manual pointing to a damaged or missing file.
+        if (
+            restored and damaged and write.previous and write.previous["local_path"] == write.local_path
+            and write.previous["file_sha256"] == upload.sha256
+        ):
+            publish_bytes(Path(write.local_path), contents)
+        raise
+
+
 @app.post("/ingest/{brand}/{model:path}")
 async def ingest_manual_upload(brand: str, model: str, request: Request, file: UploadFile = File(...)):
     """Accept a PDF upload from the admin portal and store it as the file for this
@@ -222,8 +269,10 @@ async def ingest_manual_upload(brand: str, model: str, request: Request, file: U
 
     # Business rule: a replacement can displace a working manual, so every page of it must open.
     # A cut-off or damaged file is refused before anything is stored.
-    if readable_page_count(contents) < 1:
+    pages = readable_page_count(contents)
+    if pages < 1:
         raise HTTPException(status_code=400, detail="PDF has no readable pages")
+    upload = ValidatedUpload(hashlib.sha256(contents).hexdigest(), pages)
 
     # Write to temp file for the existing ingestion pipeline
     temp_dir = None
@@ -241,35 +290,17 @@ async def ingest_manual_upload(brand: str, model: str, request: Request, file: U
             "source_url": STAFF_UPLOAD_SOURCE,
             "file_url": STAFF_UPLOAD_SOURCE,
             "local_path": temp_pdf_path,
+            "validated_upload": upload,
         }
 
-        ingest_result = validate_and_ingest_manual(result_dict, replace_existing=True)
+        try:
+            ingest_result = validate_and_ingest_manual(result_dict, replace_existing=True)
+        except StagedUploadMismatch as exc:
+            raise HTTPException(status_code=500, detail="Staged file does not match the upload") from exc
         if not ingest_result or not ingest_result.id:
             raise HTTPException(status_code=500, detail="Failed to ingest document")
 
-        # Invariant: "ok" means the uploaded bytes are what a fetch is served. Fail closed
-        # otherwise, so the admin portal never resumes a job against another file. The ingest
-        # verified the bytes on disk before it committed the row, so nothing below writes.
-        uploaded_sha256 = hashlib.sha256(contents).hexdigest()
-        if ingest_result.sha256 != uploaded_sha256:
-            logger.error("Admin ingest stored a different file for %s %s", brand, normalized_model)
-            raise HTTPException(status_code=500, detail="Stored file does not match the upload")
-
-        # Last step, on purpose: read back what a fetch is served now. Success is defined here.
-        served = find_cached_document(brand, normalized_model)
-        if served is None:
-            logger.error("Admin ingest left nothing to serve for %s %s", brand, normalized_model)
-            raise HTTPException(status_code=500, detail="Upload stored but not served for this model")
-
-        # Verify the resolved storage path is under BLOB_ROOT (A03 defense in depth)
-        if not is_within_blob_root(served["local_path"]):
-            logger.error("Path traversal detected: %s is outside BLOB_ROOT", served["local_path"])
-            raise HTTPException(status_code=400, detail="Invalid path")
-
-        # Another staff upload for this model committed after ours. It won; say so.
-        if served["id"] != ingest_result.id or served["file_sha256"] != uploaded_sha256:
-            logger.warning("Admin ingest for %s %s was replaced by another upload", brand, normalized_model)
-            raise HTTPException(status_code=409, detail="Another upload for this model replaced this one")
+        _verify_staff_upload(brand, normalized_model, ingest_result, upload, contents)
 
         replaced_existing = ingest_result.previous_sha256 is not None
         logger.info(

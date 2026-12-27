@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-_TEST_ROOT = tempfile.mkdtemp(prefix="scraper-tests-")
+_TEST_ROOT = Path(tempfile.mkdtemp(prefix="scraper-tests-")).resolve(strict=True)
 
 os.environ["DB_PATH"] = os.path.join(_TEST_ROOT, "manuals.db")
 os.environ["BLOB_ROOT"] = os.path.join(_TEST_ROOT, "storage")
@@ -37,17 +37,26 @@ sys.modules["serpapi_scraper.ai_captcha_bridge"] = _bridge
 
 import pytest  # noqa: E402
 
-from app import db  # noqa: E402
+from app import config, db, storage  # noqa: E402
 
 
 def _empty_store():
+    # Imports can predate conftest, and settings are copied into db and storage at import time.
+    # Check the actual targets before even opening SQLite. Never delete a path from the environment.
+    for path in (config.DB_PATH, db.DB_PATH, Path(os.environ["DB_PATH"])):
+        if path.resolve() != _TEST_ROOT / "manuals.db":
+            raise RuntimeError("Refusing to reset a database outside the test directory")
+    for path in (config.BLOB_ROOT, storage.BLOB_ROOT, Path(os.environ["BLOB_ROOT"])):
+        if path.resolve() != _TEST_ROOT / "storage":
+            raise RuntimeError("Refusing to reset storage outside the test directory")
+
     db.init_db()
     conn = db.get_db()
     conn.execute("DELETE FROM documents")
     conn.commit()
     conn.close()
     # Stored files are named by hash, so one left behind would be reused by the next test.
-    shutil.rmtree(os.environ["BLOB_ROOT"], ignore_errors=True)
+    shutil.rmtree(_TEST_ROOT / "storage", ignore_errors=True)
     yield
 
 

@@ -10,16 +10,23 @@ is the file served for that brand and model from then on.
 import sqlite3
 import time
 import random
-from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from contextlib import closing
+from typing import Any, Dict, List, NamedTuple, Optional
+from uuid import uuid4
 
 from .config import DB_PATH
 from .logging_config import get_logger
 
 logger = get_logger("database")
 
-# source_url of a row written by the admin upload endpoint. The lookup below keys on it.
+# Historical uploads also have this source. Only new, validated uploads get priority.
 STAFF_UPLOAD_SOURCE = "admin_upload"
+DOCUMENT_FIELDS = {
+    "brand", "model_number", "doc_type", "equipment_category", "equipment_type",
+    "title", "language", "published_at", "source_url", "file_url", "file_sha256",
+    "size_bytes", "pages", "ocr_applied", "english_present", "status", "http_status",
+    "local_path", "text_path", "text", "ingested_at", "last_seen_at",
+}
 
 
 def _retry_on_busy(func, max_retries=5, base_delay=0.1):
@@ -97,7 +104,15 @@ def init_db() -> None:
         """
     )
 
-
+    # No backfill. Upgrading must not change the choice for any existing model.
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS staff_uploads (
+            document_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+            upload_id TEXT NOT NULL
+        )
+        """
+    )
 
     # Basic indexes
     cur.execute("CREATE INDEX IF NOT EXISTS idx_documents_brand ON documents(brand);")
@@ -150,12 +165,16 @@ def init_db() -> None:
     conn.close()
 
 
-def insert_or_ignore_document(doc: Dict[str, Any]) -> Optional[int]:
-    # Security boundary: the staff marker decides which file is served for a model, so only the
-    # authenticated upload path (replace_or_insert_document) may write it. A scraped or crawled
-    # item that carries it is refused rather than stored as a staff choice.
-    if doc.get("source_url") == STAFF_UPLOAD_SOURCE:
+def _check_fields(fields: Dict[str, Any], *, staff: bool = False) -> None:
+    # SQLite folds identifier case, but Python dictionary lookups do not.
+    if not fields.keys() <= DOCUMENT_FIELDS:
+        raise ValueError("Expected canonical document column names")
+    if not staff and fields.get("source_url") == STAFF_UPLOAD_SOURCE:
         raise ValueError("source_url 'admin_upload' is reserved for staff uploads")
+
+
+def insert_or_ignore_document(doc: Dict[str, Any]) -> Optional[int]:
+    _check_fields(doc)
 
     def _insert():
         conn = get_db()
@@ -177,17 +196,18 @@ def insert_or_ignore_document(doc: Dict[str, Any]) -> Optional[int]:
 def update_document(doc_id: int, fields: Dict[str, Any]) -> None:
     if not fields:
         return
+    _check_fields(fields)
 
     def _update():
-        conn = get_db()
-        cur = conn.cursor()
-        sets = ", ".join([f"{k} = :{k}" for k in fields.keys()])
-        fields["id"] = doc_id
-        cur.execute(f"UPDATE documents SET {sets} WHERE id = :id", fields)
-        conn.commit()
-        conn.close()
+        with closing(get_db()) as conn, conn:
+            _update_fields(conn, doc_id, fields)
 
     _retry_on_busy(_update)
+
+
+def _update_fields(conn: sqlite3.Connection, doc_id: int, fields: Dict[str, Any]) -> None:
+    sets = ", ".join(f"{key} = :{key}" for key in fields)
+    conn.execute(f"UPDATE documents SET {sets} WHERE id = :id", {**fields, "id": doc_id})
 
 
 # A staff upload says which file is right, not what kind of equipment it is. The classification a
@@ -195,66 +215,83 @@ def update_document(doc_id: int, fields: Dict[str, Any]) -> None:
 KEPT_ON_REPLACE = ("equipment_category", "equipment_type")
 
 
-def replace_or_insert_document(doc: Dict[str, Any]) -> Tuple[int, Optional[Dict[str, Any]]]:
-    """Stores `doc` as the row for its brand, model and doc_type, overwriting a row already there.
+class StaffWrite(NamedTuple):
+    document_id: int
+    upload_id: str
+    local_path: str
+    previous: Optional[Dict[str, Any]]
 
-    Used only for staff uploads. Returns the row id and, when a row was overwritten, the id, file
-    hash, source and title it held before. The previous PDF stays on disk; only the row changes,
-    and the columns in KEPT_ON_REPLACE keep their stored values.
-    """
-    columns = list(doc.keys())
+
+def replace_or_insert_document(doc: Dict[str, Any]) -> StaffWrite:
+    """Select a validated owner manual and retain the prior row for conditional recovery."""
+    _check_fields(doc, staff=True)
+    if doc["source_url"] != STAFF_UPLOAD_SOURCE or doc["doc_type"] != "owner":
+        raise ValueError("Only a staff owner manual can replace a document")
+    upload_id = uuid4().hex
 
     def _replace():
-        conn = get_db()
-        try:
-            # Invariant: one writer at a time. BEGIN IMMEDIATE takes the write lock before the read,
-            # so two uploads for one model cannot both see "no row" and then collide on the insert.
+        with closing(get_db()) as conn, conn:
+            # Lock before reading so the snapshot includes the last writer's complete selection.
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT id, file_sha256, source_url, title FROM documents "
+                "SELECT documents.*, staff_uploads.upload_id FROM documents "
+                "LEFT JOIN staff_uploads ON document_id = documents.id "
                 "WHERE brand = :brand AND model_number = :model_number AND doc_type = :doc_type",
                 doc,
             ).fetchone()
             if row is None:
-                placeholders = ",".join(f":{column}" for column in columns)
+                placeholders = ",".join(f":{column}" for column in doc)
                 cur = conn.execute(
-                    f"INSERT INTO documents ({','.join(columns)}) VALUES ({placeholders})", doc
+                    f"INSERT INTO documents ({','.join(doc)}) VALUES ({placeholders})", doc
                 )
                 doc_id = int(cur.lastrowid)
-                previous = None
             else:
                 doc_id = int(row["id"])
-                previous = dict(row)
-                assignments = ", ".join(
-                    f"{column} = :{column}" for column in columns if column not in KEPT_ON_REPLACE
-                )
-                conn.execute(
-                    f"UPDATE documents SET {assignments} WHERE id = :_row_id",
-                    {**doc, "_row_id": doc_id},
-                )
-            conn.commit()
-            return doc_id, previous
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+                _update_fields(conn, doc_id, {k: v for k, v in doc.items() if k not in KEPT_ON_REPLACE})
+            conn.execute(
+                "INSERT OR REPLACE INTO staff_uploads (document_id, upload_id) VALUES (?, ?)",
+                (doc_id, upload_id),
+            )
+            return StaffWrite(doc_id, upload_id, doc["local_path"], dict(row) if row else None)
 
     return _retry_on_busy(_replace)
 
 
-def find_cached_document(brand: str, model_number: str) -> Optional[Dict[str, Any]]:
-    """Returns the stored document served for a brand and model, or None when nothing is stored.
+def restore_previous_document(write: StaffWrite) -> bool:
+    """Undo just this write. A newer upload can have the same row, hash and path."""
+    def _restore():
+        with closing(get_db()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            deleted = conn.execute(
+                "DELETE FROM staff_uploads WHERE document_id = ? AND upload_id = ?",
+                (write.document_id, write.upload_id),
+            )
+            if not deleted.rowcount:
+                return False
+            if write.previous is None:
+                conn.execute("DELETE FROM documents WHERE id = ?", (write.document_id,))
+            else:
+                fields = {key: write.previous[key] for key in DOCUMENT_FIELDS}
+                _update_fields(conn, write.document_id, fields)
+                if write.previous["upload_id"] is not None:
+                    conn.execute(
+                        "INSERT INTO staff_uploads (document_id, upload_id) VALUES (?, ?)",
+                        (write.document_id, write.previous["upload_id"]),
+                    )
+            return True
 
-    The row carries id, local_path, file_sha256 and source_url.
-    Business rule: a file uploaded by staff wins over anything scraped. Without one, the choice is
-    the same single-row lookup as before, so models with no staff upload are served as they were.
-    """
-    conn = get_db()
-    try:
+    return _retry_on_busy(_restore)
+
+
+def find_cached_document(brand: str, model_number: str) -> Optional[Dict[str, Any]]:
+    """Prefer a new correction. Preserve the original lookup for every other model."""
+    with closing(get_db()) as conn:
+        conn.execute("BEGIN")
         row = conn.execute(
-            "SELECT id, local_path, file_sha256, source_url FROM documents WHERE brand = ? AND model_number = ? "
-            "AND source_url = ? AND local_path IS NOT NULL ORDER BY id DESC LIMIT 1",
+            "SELECT id, local_path, file_sha256, source_url, upload_id FROM documents "
+            "JOIN staff_uploads ON document_id = documents.id "
+            "WHERE brand = ? AND model_number = ? AND doc_type = 'owner' "
+            "AND source_url = ? AND local_path IS NOT NULL",
             (brand, model_number, STAFF_UPLOAD_SOURCE),
         ).fetchone()
         if row is None:
@@ -264,8 +301,6 @@ def find_cached_document(brand: str, model_number: str) -> Optional[Dict[str, An
                 (brand, model_number),
             ).fetchone()
         return dict(row) if row else None
-    finally:
-        conn.close()
 
 
 def fetch_document(doc_id: int) -> Optional[Dict[str, Any]]:

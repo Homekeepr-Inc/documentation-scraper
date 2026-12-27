@@ -10,14 +10,18 @@ import gzip
 import hashlib
 import io
 import time
+import zlib
+from copy import copy
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 import requests
 from langdetect import detect, DetectorFactory
 
 # Switched from pdfminer due to >20 second performance difference https://github.com/microsoft/markitdown/issues/1276
-from pypdf import PdfReader 
+from pypdf import PdfReader
+from pypdf.filters import decode_stream_data
+from pypdf.generic import ArrayObject, ContentStream, NameObject
 
 from . import db
 from .storage import paths_for, publish_bytes
@@ -35,8 +39,18 @@ class IngestResult:
     pages: int
     size_bytes: int
     english_present: bool
-    # Hash of the file this upload replaced. None when nothing was stored or the bytes were the same.
+    # Previous owner hash, only when the owner bytes changed.
     previous_sha256: Optional[str] = None
+    staff_write: Optional[db.StaffWrite] = None
+
+
+class ValidatedUpload(NamedTuple):
+    sha256: str
+    pages: int
+
+
+class StagedUploadMismatch(PDFProcessingError):
+    """The temporary copy differs from the request validated by the upload endpoint."""
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -52,24 +66,62 @@ def file_sha256(path) -> Optional[str]:
         return None
 
 
-def readable_page_count(pdf_bytes: bytes) -> int:
-    """Pages in a PDF whose every page opens, or 0 when the file is cut off or damaged.
+def _check_flate(data: bytes) -> None:
+    """Check compressed page data before pypdf can silently recover partial or empty output."""
+    try:
+        zlib.decompress(data)
+    except zlib.error:
+        # Some Bosch pages omit the last two bytes of the zlib checksum. Require a complete
+        # DEFLATE payload and verify the header and the surviving checksum bytes on retry.
+        raw = zlib.decompressobj(-zlib.MAX_WBITS)
+        decoded = raw.decompress(data[2:])
+        if not raw.eof or len(raw.unused_data) != 2:
+            raise
+        zlib.decompress(data + zlib.adler32(decoded).to_bytes(4, "big")[2:])
 
-    Opening means the page list reads and each page's declared content can be loaded. A page with
-    no content at all is a blank page and is fine. A page that names content which is missing or
-    cannot be loaded is damage: the page tree of a cut-off file often still reads.
-    """
+
+def _check_stream(stream) -> None:
+    if "/Filter" not in stream:
+        return
+    filters = stream["/Filter"]
+    if not isinstance(filters, ArrayObject):
+        filters = [filters]
+    for index, name in enumerate(filters):
+        if name.get_object() in ("/FlateDecode", "/Fl"):
+            # Read the encoded data, applying only filters preceding this compression step.
+            if index:
+                prefix = copy(stream)
+                prefix[NameObject("/Filter")] = ArrayObject(filters[:index])
+                _check_flate(decode_stream_data(prefix))
+            else:
+                _check_flate(stream._data)
+
+
+def _check_pages(node, reader: PdfReader) -> int:
+    # pypdf's flattened page list silently skips unresolved children. Walk the actual tree
+    # and check every subtree, including when an encrypted PDF reports its declared count.
+    if node["/Type"] == "/Pages":
+        count = sum(_check_pages(child.get_object(), reader) for child in node["/Kids"])
+        if count != node["/Count"]:
+            raise ValueError("Incorrect PDF page count")
+        return count
+    if node["/Type"] != "/Page":
+        raise ValueError("Invalid PDF page")
+    if "/Contents" in node:
+        contents = node["/Contents"]
+        streams = contents if isinstance(contents, ArrayObject) else [contents]
+        for stream in streams:
+            _check_stream(stream.get_object())
+        # Operations are parsed lazily. A single instruction can span several streams.
+        _ = ContentStream(contents, reader).operations
+    return 1
+
+
+def readable_page_count(pdf_bytes: bytes) -> int:
+    """Count structurally readable pages, including blank pages. Text extraction is optional."""
     try:
         reader = PdfReader(io.BytesIO(pdf_bytes))
-        pages = len(reader.pages)
-        for page in reader.pages:
-            if "/Contents" not in page:
-                continue
-            contents = page.get_contents()
-            if contents is None:
-                return 0
-            contents.get_data()
-        return pages
+        return _check_pages(reader.root_object["/Pages"], reader)
     except Exception:
         return 0
 
@@ -114,12 +166,16 @@ def _english_present(text: str) -> bool:
         return False
 
 # Added to distinguish between ingesting from a web url and from disk as they are different workflows.
-def ingest_from_local_path(brand: str, model_number: str, doc_type: str, title: str, source_url: str, file_url: str, local_path: str, equipment_category: str = "appliance", equipment_type: str = "unknown", replace_existing: bool = False) -> IngestResult:
-    # Security boundary: replacing and the staff marker go together. The marker decides which file a
-    # model is served, so nothing but the authenticated upload path may store it, and a replacement
-    # is always recorded as a staff choice.
+def ingest_from_local_path(
+    brand: str, model_number: str, doc_type: str, title: str, source_url: str, file_url: str,
+    local_path: str, equipment_category: str = "appliance", equipment_type: str = "unknown",
+    replace_existing: bool = False, *, validated_upload: Optional[ValidatedUpload] = None,
+) -> IngestResult:
+    # Only the authenticated upload path can make a new staff selection.
     if replace_existing != (source_url == db.STAFF_UPLOAD_SOURCE):
         raise ValueError("replace_existing and the staff upload source must be used together")
+    if replace_existing and doc_type != "owner":
+        raise ValueError("Staff uploads replace owner manuals only")
 
     # Check if we already have this document (by brand, model, doc_type)
     existing = db.get_db().execute("SELECT id, file_sha256, pages, size_bytes, english_present FROM documents WHERE brand = ? AND model_number = ? AND doc_type = ?", (brand.lower(), model_number, doc_type)).fetchone()
@@ -135,8 +191,17 @@ def ingest_from_local_path(brand: str, model_number: str, doc_type: str, title: 
     
     size_bytes = len(pdf_bytes)
     sha = _sha256_bytes(pdf_bytes)
-    
+    if replace_existing:
+        if validated_upload is None:
+            validated_upload = ValidatedUpload(sha, readable_page_count(pdf_bytes))
+        if sha != validated_upload.sha256:
+            raise StagedUploadMismatch("Staged PDF does not match the upload")
+        if validated_upload.pages < 1:
+            raise PDFProcessingError("PDF has no readable pages")
+
     text, pages = _extract_text_and_pages(pdf_bytes)
+    if replace_existing and validated_upload is not None:
+        pages = validated_upload.pages
     english = _english_present(text)
 
     pdf_path, text_path = paths_for(brand, model_number, doc_type, sha, equipment_category)
@@ -170,15 +235,19 @@ def ingest_from_local_path(brand: str, model_number: str, doc_type: str, title: 
     }
 
     if replace_existing:
-        doc_id, previous = db.replace_or_insert_document(doc)
+        write = db.replace_or_insert_document(doc)
+        previous = write.previous
         previous_sha256 = None
         if previous is not None and previous["file_sha256"] != sha:
             previous_sha256 = previous["file_sha256"]
             logger.info(
-                f"Replaced stored document {doc_id} for {brand} {model_number} {doc_type}: "
+                f"Replaced stored document {write.document_id} for {brand} {model_number} {doc_type}: "
                 f"was sha256 {previous['file_sha256']} from {previous['source_url']}, now sha256 {sha}"
             )
-        return IngestResult(id=doc_id, sha256=sha, pages=pages, size_bytes=size_bytes, english_present=english, previous_sha256=previous_sha256)
+        return IngestResult(
+            id=write.document_id, sha256=sha, pages=pages, size_bytes=size_bytes,
+            english_present=english, previous_sha256=previous_sha256, staff_write=write,
+        )
 
     doc_id = db.insert_or_ignore_document(doc)
     return IngestResult(id=doc_id, sha256=sha, pages=pages, size_bytes=size_bytes, english_present=english)

@@ -1019,7 +1019,7 @@ def validate_and_ingest_manual(result, validate_content=False, replace_existing=
         validate_content (bool): Whether to validate that PDF content contains the model number
         replace_existing (bool): Overwrite the file already stored for this brand, model and doc_type.
                        Only the staff upload endpoint sets this; scrapers must leave it False.
-                       Requires local_path.
+                       Requires local_path and the validated request hash and page count.
 
     Returns:
         IngestResult: Result of the ingestion, or None if validation fails
@@ -1057,7 +1057,8 @@ def validate_and_ingest_manual(result, validate_content=False, replace_existing=
             source_url=result['source_url'],
             file_url=result['file_url'],
             local_path=result['local_path'],
-            replace_existing=replace_existing
+            replace_existing=replace_existing,
+            validated_upload=result["validated_upload"] if replace_existing else None,
         )
     else:
         return ingest_from_url(

@@ -13,11 +13,15 @@ blank pages built with pypdf, so no network and no real manuals are involved.
 
 import hashlib
 import io
+import zlib
+from contextlib import closing
+from pathlib import Path
 
+import conftest
 import pytest
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, IndirectObject, NameObject
+from pypdf.generic import ArrayObject, DecodedStreamObject, IndirectObject, NameObject, NumberObject
 
 import utils  # headless-browser-scraper/utils.py, on the path via conftest
 from app import db, ingest, storage
@@ -36,13 +40,27 @@ def make_pdf(width: int) -> bytes:
     return buffer.getvalue()
 
 
-def make_pdf_with_content() -> bytes:
+def make_pdf_with_content(data=b"BT /F1 12 Tf 20 100 Td (manual) Tj ET", filters=()) -> bytes:
     """A one-page PDF whose page has a real content stream."""
     writer = PdfWriter()
     page = writer.add_blank_page(width=400, height=200)
     stream = DecodedStreamObject()
-    stream.set_data(b"BT /F1 12 Tf 20 100 Td (manual) Tj ET")
+    stream.set_data(data)
+    if filters:
+        stream[NameObject("/Filter")] = ArrayObject([NameObject(name) for name in filters])
     page[NameObject("/Contents")] = writer._add_object(stream)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def make_pdf_with_bad_tree(count: int, missing_page: bool) -> bytes:
+    writer = PdfWriter()
+    writer.add_blank_page(width=400, height=200)
+    tree = writer.get_object(writer._pages)
+    if missing_page:
+        tree["/Kids"].append(IndirectObject(999, 0, writer))
+    tree[NameObject("/Count")] = NumberObject(count)
     buffer = io.BytesIO()
     writer.write(buffer)
     return buffer.getvalue()
@@ -96,6 +114,30 @@ def served_bytes(model: str = "RX-100") -> bytes:
     assert served is not None
     with open(served["local_path"], "rb") as handle:
         return handle.read()
+
+
+class TestStoreIsolation:
+    def test_preloaded_database_is_never_reset(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(db, "DB_PATH", tmp_path / "fixture-catalog.db")
+        db.init_db()
+        db.insert_or_ignore_document({"brand": "acme", "model_number": "fixture-model"})
+        with pytest.raises(RuntimeError, match="database outside"):
+            next(conftest._empty_store())
+        assert row_count() == 1
+
+    @pytest.mark.parametrize("preloaded", [True, False])
+    def test_foreign_storage_aborts_before_database_reset(self, tmp_path, monkeypatch, preloaded):
+        scrape_in(tmp_path, make_pdf(300))
+        sentinel = tmp_path / "fixture-keep"
+        sentinel.write_bytes(b"fixture-data")
+        if preloaded:
+            monkeypatch.setattr(storage, "BLOB_ROOT", tmp_path)
+        else:
+            monkeypatch.setenv("BLOB_ROOT", str(tmp_path))
+        with pytest.raises(RuntimeError, match="storage outside"):
+            next(conftest._empty_store())
+        assert sentinel.read_bytes() == b"fixture-data"
+        assert row_count() == 1
 
 
 class TestIngest:
@@ -251,6 +293,32 @@ class TestIngest:
             )
         assert row_count() == 0
 
+    @pytest.mark.parametrize("field", ["source_url", "Source_Url", "SOURCE_URL"])
+    def test_generic_writes_cannot_set_the_staff_marker(self, field):
+        ordinary = {"brand": "acme", "model_number": "RX-100", "doc_type": "service"}
+        with pytest.raises(ValueError):
+            db.insert_or_ignore_document({**ordinary, field: db.STAFF_UPLOAD_SOURCE})
+        doc_id = db.insert_or_ignore_document(ordinary)
+        with pytest.raises(ValueError):
+            db.update_document(doc_id, {field: db.STAFF_UPLOAD_SOURCE})
+        assert db.fetch_document(doc_id)["source_url"] is None
+        db.update_document(doc_id, {"title": "fixture-title"})
+        assert db.fetch_document(doc_id)["title"] == "fixture-title"
+
+    def test_complete_deflate_with_a_short_checksum_is_readable(self):
+        compressed = zlib.compress(b"BT (fixture-manual) Tj ET")
+        assert ingest.readable_page_count(make_pdf_with_content(compressed[:-2], ["/FlateDecode"])) == 1
+        damaged = compressed[:-4] + bytes([compressed[-4] ^ 1, compressed[-3]])
+        assert ingest.readable_page_count(make_pdf_with_content(damaged, ["/FlateDecode"])) == 0
+        assert ingest.readable_page_count(make_pdf_with_content(compressed[:-6], ["/FlateDecode"])) == 0
+
+    def test_compression_after_another_filter_is_checked(self):
+        filters = ["/ASCIIHexDecode", "/FlateDecode"]
+        compressed = zlib.compress(b"BT (fixture-manual) Tj ET")
+        encoded = compressed.hex().encode() + b">"
+        assert ingest.readable_page_count(make_pdf_with_content(encoded, filters)) == 1
+        assert ingest.readable_page_count(make_pdf_with_content(b"616263>", filters)) == 0
+
     def test_a_page_with_no_content_is_a_blank_page_and_a_page_with_content_reads(self):
         assert ingest.readable_page_count(make_pdf(400)) == 1
         assert ingest.readable_page_count(make_pdf_with_content()) == 1
@@ -304,6 +372,56 @@ class TestUploadEndpoint:
         assert response.json()["previous_sha256"] is None
         assert client.get("/scrape/acme/RX-100", headers=SCRAPER_HEADERS).content == right
 
+    def test_an_installation_sheet_is_not_a_previous_owner_manual(self, client, tmp_path):
+        sheet = scrape_in(tmp_path, make_pdf(300), doc_type="installation",
+                          equipment_category="hvac", equipment_type="furnace")
+        right = make_pdf(400)
+        response = self.upload(client, right)
+        assert response.status_code == 200
+        assert response.json()["replaced_existing"] is False
+        assert response.json()["previous_sha256"] is None
+        owner = db.fetch_document(response.json()["id"])
+        assert (owner["equipment_category"], owner["equipment_type"]) == ("appliance", "unknown")
+        assert db.fetch_document(sheet.id)["equipment_type"] == "furnace"
+        assert served_bytes() == right
+
+    @pytest.mark.parametrize("legacy", [make_pdf(400)[:25], make_pdf(400)], ids=["fragment", "valid"])
+    def test_upgrade_does_not_promote_a_legacy_staff_row(self, client, tmp_path, legacy):
+        sheet = make_pdf(300)
+        scrape_in(tmp_path, sheet, doc_type="installation")
+        path, _ = storage.paths_for("acme", "RX-100", "owner", sha256(legacy))
+        path.write_bytes(legacy)
+        # Simulate the prior endpoint, which put admin_upload in both URL fields.
+        with closing(db.get_db()) as conn, conn:
+            conn.execute(
+                "INSERT INTO documents (brand, model_number, doc_type, source_url, file_url, "
+                "file_sha256, local_path) VALUES ('acme', 'RX-100', 'owner', ?, ?, ?, ?)",
+                (db.STAFF_UPLOAD_SOURCE, db.STAFF_UPLOAD_SOURCE, sha256(legacy), str(path)),
+            )
+            original = conn.execute(
+                "SELECT id, local_path FROM documents WHERE brand = ? AND model_number = ? "
+                "AND local_path IS NOT NULL LIMIT 1", ("acme", "RX-100"),
+            ).fetchone()
+        assert Path(original["local_path"]).read_bytes() == sheet
+        db.init_db()
+        assert client.get("/scrape/acme/RX-100", headers=SCRAPER_HEADERS).content == sheet
+        correct = make_pdf(500)
+        assert self.upload(client, correct).status_code == 200
+        db.init_db()
+        assert client.get("/scrape/acme/RX-100", headers=SCRAPER_HEADERS).content == correct
+
+    def test_both_routes_reject_backslashes_before_model_normalization(self, client):
+        assert self.upload(client, make_pdf(400), model="RX%5C900").status_code == 400
+        assert client.get("/scrape/acme/RX%5C900", headers=SCRAPER_HEADERS).status_code == 400
+        assert row_count() == 0
+
+    def test_validated_page_count_survives_failed_text_extraction(self, client, monkeypatch):
+        monkeypatch.setattr(ingest, "_extract_text_and_pages", lambda data: ("", 0))
+        response = self.upload(client, make_pdf_with_content())
+        assert response.status_code == 200
+        assert response.json()["pages"] == 1
+        assert db.fetch_document(response.json()["id"])["pages"] == 1
+
     def test_an_upload_without_the_ingest_header_is_refused_and_changes_nothing(self, client, tmp_path):
         wrong = make_pdf(300)
         scrape_in(tmp_path, wrong)
@@ -334,8 +452,17 @@ class TestUploadEndpoint:
 
     @pytest.mark.parametrize(
         "damaged",
-        [make_pdf_with_missing_content(), make_pdf_with_content().replace(b"endstream", b"endstrea", 1)],
-        ids=["content named but missing", "content stream cut short"],
+        [
+            make_pdf_with_missing_content(),
+            make_pdf_with_content().replace(b"endstream", b"endstrea", 1),
+            make_pdf_with_bad_tree(2, missing_page=True),
+            make_pdf_with_bad_tree(1, missing_page=True),
+            make_pdf_with_bad_tree(2, missing_page=False),
+            make_pdf_with_content(b"BT (fixture-unterminated"),
+            make_pdf_with_content(b"fixture-broken", ["/FlateDecode"]),
+        ],
+        ids=["content named but missing", "content stream cut short", "missing page",
+             "missing page despite matching count", "wrong page count", "open string", "bad compression"],
     )
     def test_a_pdf_whose_pages_do_not_open_is_refused_and_changes_nothing(self, client, tmp_path, damaged):
         wrong = make_pdf(300)
@@ -363,6 +490,109 @@ class TestUploadEndpoint:
 
         assert response.status_code == 409
         assert served_bytes() == theirs
+
+    @pytest.mark.parametrize("staged", [make_pdf(400)[:20], make_pdf(500)], ids=["truncated", "other PDF"])
+    def test_staging_damage_cannot_publish_or_commit(self, client, tmp_path, monkeypatch, staged):
+        original = make_pdf(300)
+        scrape_in(tmp_path, original)
+        before = db.search_documents()
+        real_ingest = scraper_app.validate_and_ingest_manual
+
+        def change_staged_copy(result, replace_existing=False):
+            Path(result["local_path"]).write_bytes(staged)
+            return real_ingest(result, replace_existing=replace_existing)
+
+        monkeypatch.setattr(scraper_app, "validate_and_ingest_manual", change_staged_copy)
+        monkeypatch.setattr(ingest, "publish_bytes", lambda *args: pytest.fail("published a staged mismatch"))
+        response = self.upload(client, make_pdf(400))
+        assert response.status_code == 500
+        assert db.search_documents() == before
+        assert served_bytes() == original
+
+    @pytest.mark.parametrize("prior", ["empty", "installation", "scraped", "staff", "identical"])
+    @pytest.mark.parametrize("fault", ["truncate", "remove"])
+    def test_post_commit_damage_restores_the_previous_selection(
+        self, client, tmp_path, monkeypatch, prior, fault,
+    ):
+        old = make_pdf(300)
+        new = old if prior == "identical" else make_pdf(400)
+        monkeypatch.setattr(ingest, "_extract_text_and_pages",
+                            lambda data: ("furnace" if data == old else "refrigerator", 1))
+        if prior in ("installation", "staff"):
+            scrape_in(tmp_path, old, doc_type="installation")
+        if prior == "scraped":
+            scrape_in(tmp_path, old, equipment_category="hvac", equipment_type="furnace")
+        if prior in ("staff", "identical"):
+            staff_upload(tmp_path, old)
+        before = db.search_documents()
+        selection = db.find_cached_document("acme", "RX-100")
+        real_ingest = scraper_app.validate_and_ingest_manual
+
+        def damage_after_commit(result, replace_existing=False):
+            ingested = real_ingest(result, replace_existing=replace_existing)
+            path = Path(db.fetch_document(ingested.id)["local_path"])
+            if fault == "remove":
+                path.unlink()
+            else:
+                path.write_bytes(new[:20])
+            return ingested
+
+        monkeypatch.setattr(scraper_app, "validate_and_ingest_manual", damage_after_commit)
+        response = self.upload(client, new)
+        assert response.status_code == 500
+        assert db.find_cached_document("acme", "RX-100") == selection
+        assert db.search_documents() == before
+        assert db.search_documents(query="furnace") == before
+        assert db.search_documents(query="refrigerator") == []
+        if selection:
+            assert client.get("/scrape/acme/RX-100", headers=SCRAPER_HEADERS).content == old
+
+    @pytest.mark.parametrize("same_bytes", [False, True])
+    def test_a_new_upload_during_readback_wins_even_for_identical_bytes(
+        self, client, tmp_path, monkeypatch, same_bytes,
+    ):
+        ours = make_pdf(400)
+        theirs = ours if same_bytes else make_pdf(500)
+        scrape_in(tmp_path, make_pdf(300))
+        real_hash = scraper_app.file_sha256
+
+        def upload_during_hash(path):
+            digest = real_hash(path)
+            staff_upload(tmp_path, theirs)
+            return digest
+
+        monkeypatch.setattr(scraper_app, "file_sha256", upload_during_hash)
+        assert self.upload(client, ours).status_code == 409
+        assert served_bytes() == theirs
+
+    def test_recovery_cannot_undo_an_upload_after_the_final_read(self, client, tmp_path, monkeypatch):
+        ours, theirs = make_pdf(400), make_pdf(500)
+        scrape_in(tmp_path, make_pdf(300))
+        real_restore = scraper_app.restore_previous_document
+
+        def upload_before_recovery(write):
+            staff_upload(tmp_path, theirs)
+            return real_restore(write)
+
+        monkeypatch.setattr(scraper_app, "file_sha256", lambda path: None)
+        monkeypatch.setattr(scraper_app, "restore_previous_document", upload_before_recovery)
+        assert self.upload(client, ours).status_code == 500
+        assert served_bytes() == theirs
+
+    def test_a_path_change_during_readback_is_detected(self, client, tmp_path, monkeypatch):
+        old = make_pdf(300)
+        original = scrape_in(tmp_path, old)
+        old_path = db.fetch_document(original.id)["local_path"]
+        real_hash = scraper_app.file_sha256
+
+        def change_path(path):
+            db.update_document(original.id, {"local_path": old_path})
+            return real_hash(path)
+
+        monkeypatch.setattr(scraper_app, "file_sha256", change_path)
+        assert self.upload(client, make_pdf(400)).status_code == 500
+        assert served_bytes() == old
+        assert db.fetch_document(original.id)["file_sha256"] == sha256(old)
 
     def test_an_upload_whose_bytes_do_not_land_whole_fails_and_the_old_manual_stays(self, client, tmp_path, monkeypatch):
         wrong, right = make_pdf(300), make_pdf(400)
