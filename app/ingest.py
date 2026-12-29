@@ -1,18 +1,30 @@
+"""Stores a manual PDF and its catalog row.
+
+Why: a stored file is what every later fetch for that brand and model receives.
+How: a scraped file is stored once; a second file for the same brand, model and type is skipped so
+repeat scrapes cost nothing. A file uploaded by staff sets `replace_existing`, which overwrites the
+stored row instead: staff use it to correct a manual the scraper got wrong.
+"""
+
 import gzip
 import hashlib
 import io
 import time
+import zlib
+from copy import copy
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 import requests
 from langdetect import detect, DetectorFactory
 
 # Switched from pdfminer due to >20 second performance difference https://github.com/microsoft/markitdown/issues/1276
-from pypdf import PdfReader 
+from pypdf import PdfReader
+from pypdf.filters import decode_stream_data
+from pypdf.generic import ArrayObject, ContentStream, NameObject
 
 from . import db
-from .storage import paths_for
+from .storage import paths_for, publish_bytes
 from .logging_config import get_logger
 from .exceptions import PDFProcessingError, NetworkTimeoutError
 
@@ -27,10 +39,105 @@ class IngestResult:
     pages: int
     size_bytes: int
     english_present: bool
+    # Previous owner hash, only when the owner bytes changed.
+    previous_sha256: Optional[str] = None
+    staff_write: Optional[db.StaffWrite] = None
+
+
+class ValidatedUpload(NamedTuple):
+    sha256: str
+    pages: int
+
+
+class StagedUploadMismatch(PDFProcessingError):
+    """The temporary copy differs from the request validated by the upload endpoint."""
 
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def file_sha256(path) -> Optional[str]:
+    """Hash of the file at `path`, or None when it is missing or cannot be read."""
+    try:
+        with open(path, "rb") as handle:
+            return _sha256_bytes(handle.read())
+    except OSError:
+        return None
+
+
+def _check_flate(data: bytes) -> None:
+    """Check compressed page data before pypdf can silently recover partial or empty output."""
+    try:
+        zlib.decompress(data)
+    except zlib.error:
+        # Some Bosch pages omit the last two bytes of the zlib checksum. Require a complete
+        # DEFLATE payload and verify the header and the surviving checksum bytes on retry.
+        raw = zlib.decompressobj(-zlib.MAX_WBITS)
+        decoded = raw.decompress(data[2:])
+        if not raw.eof or len(raw.unused_data) != 2:
+            raise
+        zlib.decompress(data + zlib.adler32(decoded).to_bytes(4, "big")[2:])
+
+
+def _check_stream(stream) -> None:
+    if "/Filter" not in stream:
+        return
+    filters = stream["/Filter"]
+    if not isinstance(filters, ArrayObject):
+        filters = [filters]
+    for index, name in enumerate(filters):
+        if name.get_object() in ("/FlateDecode", "/Fl"):
+            # Read the encoded data, applying only filters preceding this compression step.
+            if index:
+                prefix = copy(stream)
+                prefix[NameObject("/Filter")] = ArrayObject(filters[:index])
+                _check_flate(decode_stream_data(prefix))
+            else:
+                _check_flate(stream._data)
+
+
+def _check_pages(node, reader: PdfReader) -> int:
+    # pypdf's flattened page list silently skips unresolved children. Walk the actual tree
+    # and check every subtree, including when an encrypted PDF reports its declared count.
+    if node["/Type"] == "/Pages":
+        count = sum(_check_pages(child.get_object(), reader) for child in node["/Kids"])
+        if count != node["/Count"]:
+            raise ValueError("Incorrect PDF page count")
+        return count
+    if node["/Type"] != "/Page":
+        raise ValueError("Invalid PDF page")
+    if "/Contents" in node:
+        contents = node["/Contents"]
+        streams = contents if isinstance(contents, ArrayObject) else [contents]
+        for stream in streams:
+            _check_stream(stream.get_object())
+        # Operations are parsed lazily. A single instruction can span several streams.
+        _ = ContentStream(contents, reader).operations
+    return 1
+
+
+def readable_page_count(pdf_bytes: bytes) -> int:
+    """Count structurally readable pages, including blank pages. Text extraction is optional."""
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        return _check_pages(reader.root_object["/Pages"], reader)
+    except Exception:
+        return 0
+
+
+def _store_files(pdf_path, text_path, pdf_bytes: bytes, sha: str, text: str) -> None:
+    """Puts the PDF and its extracted text on disk, whole or not at all.
+
+    Invariant: a file at a hash-named path holds exactly the bytes of that hash. A file there with
+    other contents is the remains of an interrupted write, so it is rewritten instead of trusted.
+    """
+    if file_sha256(pdf_path) != sha:
+        publish_bytes(pdf_path, pdf_bytes)
+    if file_sha256(pdf_path) != sha:
+        raise PDFProcessingError(f"Stored PDF at {pdf_path} does not match its hash")
+    if text:
+        publish_bytes(text_path, gzip.compress(text.encode("utf-8")))
 
 
 def _extract_text_and_pages(pdf_bytes: bytes) -> Tuple[str, int]:
@@ -59,10 +166,22 @@ def _english_present(text: str) -> bool:
         return False
 
 # Added to distinguish between ingesting from a web url and from disk as they are different workflows.
-def ingest_from_local_path(brand: str, model_number: str, doc_type: str, title: str, source_url: str, file_url: str, local_path: str, equipment_category: str = "appliance", equipment_type: str = "unknown") -> IngestResult:
+def ingest_from_local_path(
+    brand: str, model_number: str, doc_type: str, title: str, source_url: str, file_url: str,
+    local_path: str, equipment_category: str = "appliance", equipment_type: str = "unknown",
+    replace_existing: bool = False, *, validated_upload: Optional[ValidatedUpload] = None,
+) -> IngestResult:
+    # Only the authenticated upload path can make a new staff selection.
+    if replace_existing != (source_url == db.STAFF_UPLOAD_SOURCE):
+        raise ValueError("replace_existing and the staff upload source must be used together")
+    if replace_existing and doc_type != "owner":
+        raise ValueError("Staff uploads replace owner manuals only")
+
     # Check if we already have this document (by brand, model, doc_type)
     existing = db.get_db().execute("SELECT id, file_sha256, pages, size_bytes, english_present FROM documents WHERE brand = ? AND model_number = ? AND doc_type = ?", (brand.lower(), model_number, doc_type)).fetchone()
-    if existing:
+    # Business rule: a scraped file never overwrites a stored one. Only a staff upload
+    # (replace_existing) goes on to replace it.
+    if existing and not replace_existing:
         logger.info(f"Skipping duplicate document: {brand} {model_number} {doc_type}")
         return IngestResult(id=existing[0], sha256=existing[1], pages=existing[2], size_bytes=existing[3], english_present=bool(existing[4]))
     
@@ -72,16 +191,21 @@ def ingest_from_local_path(brand: str, model_number: str, doc_type: str, title: 
     
     size_bytes = len(pdf_bytes)
     sha = _sha256_bytes(pdf_bytes)
-    
+    if replace_existing:
+        if validated_upload is None:
+            validated_upload = ValidatedUpload(sha, readable_page_count(pdf_bytes))
+        if sha != validated_upload.sha256:
+            raise StagedUploadMismatch("Staged PDF does not match the upload")
+        if validated_upload.pages < 1:
+            raise PDFProcessingError("PDF has no readable pages")
+
     text, pages = _extract_text_and_pages(pdf_bytes)
+    if replace_existing and validated_upload is not None:
+        pages = validated_upload.pages
     english = _english_present(text)
 
     pdf_path, text_path = paths_for(brand, model_number, doc_type, sha, equipment_category)
-    if not pdf_path.exists():
-        pdf_path.write_bytes(pdf_bytes)
-    if text:
-        with gzip.open(text_path, "wt", encoding="utf-8") as f:
-            f.write(text)
+    _store_files(pdf_path, text_path, pdf_bytes, sha, text)
 
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -110,11 +234,30 @@ def ingest_from_local_path(brand: str, model_number: str, doc_type: str, title: 
         "last_seen_at": now,
     }
 
+    if replace_existing:
+        write = db.replace_or_insert_document(doc)
+        previous = write.previous
+        previous_sha256 = None
+        if previous is not None and previous["file_sha256"] != sha:
+            previous_sha256 = previous["file_sha256"]
+            logger.info(
+                f"Replaced stored document {write.document_id} for {brand} {model_number} {doc_type}: "
+                f"was sha256 {previous['file_sha256']} from {previous['source_url']}, now sha256 {sha}"
+            )
+        return IngestResult(
+            id=write.document_id, sha256=sha, pages=pages, size_bytes=size_bytes,
+            english_present=english, previous_sha256=previous_sha256, staff_write=write,
+        )
+
     doc_id = db.insert_or_ignore_document(doc)
     return IngestResult(id=doc_id, sha256=sha, pages=pages, size_bytes=size_bytes, english_present=english)
 
 
 def ingest_from_url(brand: str, model_number: str, doc_type: str, title: str, source_url: str, file_url: str, equipment_category: str = "appliance", equipment_type: str = "unknown") -> IngestResult:
+    # Security boundary: a fetched file is never a staff choice (see ingest_from_local_path).
+    if source_url == db.STAFF_UPLOAD_SOURCE:
+        raise ValueError("the staff upload source is reserved for staff uploads")
+
     # Check if we already have this document (by brand, model, doc_type)
     existing = db.get_db().execute("SELECT id, file_sha256, pages, size_bytes, english_present FROM documents WHERE brand = ? AND model_number = ? AND doc_type = ?", (brand.lower(), model_number, doc_type)).fetchone()
     if existing:
@@ -145,11 +288,7 @@ def ingest_from_url(brand: str, model_number: str, doc_type: str, title: str, so
     english = _english_present(text)
 
     pdf_path, text_path = paths_for(brand, model_number, doc_type, sha, equipment_category)
-    if not pdf_path.exists():
-        pdf_path.write_bytes(pdf_bytes)
-    if text:
-        with gzip.open(text_path, "wt", encoding="utf-8") as f:
-            f.write(text)
+    _store_files(pdf_path, text_path, pdf_bytes, sha, text)
 
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 

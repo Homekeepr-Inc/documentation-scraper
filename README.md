@@ -189,6 +189,21 @@ python3 scripts/cli.py stats                            # Show statistics
 - **Document classification**: Auto-detect owner/service/tech_sheet/install/wiring/spec
 - **Storage**: Hierarchical filesystem + compressed text + SQLite metadata
 
+#### Staff uploads (`POST /ingest/{brand}/{model}`)
+
+The Homekeepr admin portal uses this endpoint to correct a manual. A staff upload creates or replaces the **owner** row. Subsequent `GET /scrape/{brand}/{model}` lookups prefer that PDF over other document types. A correction cannot recall a response whose file was already selected.
+
+- Both routes lowercase the brand and reject backslashes before normalization. In a model, `/` becomes `_`, so `RX/900` and `RX_900` share a record.
+- `replaced_existing`, `previous_sha256` and preservation of equipment category and type apply to the prior owner row. An identical owner upload returns `false` and `null`. With only an installation sheet stored, those fields also return `false` and `null` even though the served file changes. The new owner row starts as `appliance` / `unknown`. The sheet keeps its own classification.
+- On startup SQLite creates an empty `staff_uploads` table if absent. Only a new staff upload records a selection there. Earlier `source_url = admin_upload` rows keep their old lookup behavior. Wait until all replicas have upgraded before making corrections.
+- Scrapers, crawlers and CLI imports still skip duplicates. Both ingestion paths reserve `admin_upload` for staff, publish PDFs and compressed text by atomic rename, and check the PDF hash before saving a row. They repair incomplete files encountered at a hash path when storing a new document. Prior PDFs remain on disk.
+
+**PDF checks.** Staff uploads need at least one page. Page references and declared counts must agree, and pypdf must parse each page's content instructions. Blank pages, PDFs that open with an empty password and failed optional text extraction are allowed. Flate-compressed page streams must decompress fully. Some Bosch pages omit the last two checksum bytes, so validation accepts that case only when the compressed payload is complete and the remaining checksum bytes match. The original PDF stays unchanged. These checks reject structural failures with 400. They do not render images, verify every embedded resource or decide whether the manual fits the model.
+
+**Success and recovery.** The staged copy must match the validated request before publication. After the catalog commit, the handler hashes the selected PDF and checks the row, path, hash and upload ID again. A 200 applies at that final check. A newer upload can supersede it, and a request already superseded at the check gets 409. If verification fails, the handler restores the prior owner row and selection or removes a newly inserted row, provided the failed upload still owns the selection. This recovery requires working storage and a running handler. It cannot prevent a read between commit and recovery or detect later damage.
+
+Run `pip install -r requirements.txt -r requirements-dev.txt`, then `python -m pytest tests`. Tests run offline and refuse to reset a catalog or file store outside their temporary directory.
+
 ### 3. Search & Retrieval
 
 - **Full-text search**: SQLite FTS5 on extracted text

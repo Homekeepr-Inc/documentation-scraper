@@ -1007,7 +1007,7 @@ def ensure_pdf_download(
 # validate_content is broken as most manufacturers do not inject the real model name into the pdf.
 # They usually just mention the model series name vs specific model numbers.
 # Because of that, validate_content is set to False by default.
-def validate_and_ingest_manual(result, validate_content=False):
+def validate_and_ingest_manual(result, validate_content=False, replace_existing=False):
     """
     Validate and ingest a scraped manual result into the database.
 
@@ -1017,6 +1017,9 @@ def validate_and_ingest_manual(result, validate_content=False):
         result (dict): Scraped result containing brand, model_number, doc_type, title, source_url, file_url
                        Optionally local_path if downloaded locally.
         validate_content (bool): Whether to validate that PDF content contains the model number
+        replace_existing (bool): Overwrite the file already stored for this brand, model and doc_type.
+                       Only the staff upload endpoint sets this; scrapers must leave it False.
+                       Requires local_path and the validated request hash and page count.
 
     Returns:
         IngestResult: Result of the ingestion, or None if validation fails
@@ -1026,6 +1029,11 @@ def validate_and_ingest_manual(result, validate_content=False):
 
     local_path = result.get('local_path')
     model = result['model_number']
+
+    # A replacement must come from a file in hand: a URL fetch could fail after the caller
+    # believes the stored manual was corrected.
+    if replace_existing and not local_path:
+        raise ValueError("replace_existing requires local_path")
 
     if local_path:
         # Validate PDF file
@@ -1048,7 +1056,9 @@ def validate_and_ingest_manual(result, validate_content=False):
             title=result['title'],
             source_url=result['source_url'],
             file_url=result['file_url'],
-            local_path=result['local_path']
+            local_path=result['local_path'],
+            replace_existing=replace_existing,
+            validated_upload=result["validated_upload"] if replace_existing else None,
         )
     else:
         return ingest_from_url(

@@ -1,9 +1,11 @@
+import hashlib
 import logging
 import sys
 import os
 import shutil
 import tempfile
 import threading
+from pathlib import Path
 from queue import Queue
 from typing import Optional, Tuple
 
@@ -12,9 +14,13 @@ from fastapi.responses import FileResponse, PlainTextResponse, HTMLResponse
 from fastapi.templating import Jinja2Templates
 from starlette.responses import JSONResponse
 
-from .db import init_db, fetch_document, search_documents, get_db
+from .db import (
+    STAFF_UPLOAD_SOURCE, find_cached_document, init_db, fetch_document, search_documents,
+    get_db, restore_previous_document,
+)
+from .ingest import IngestResult, StagedUploadMismatch, ValidatedUpload, file_sha256, readable_page_count
 from .logging_config import setup_logging
-from .storage import ensure_no_traversal, is_within_blob_root, sanitize_path_segment
+from .storage import ensure_no_traversal, is_within_blob_root, publish_bytes, sanitize_path_segment
 
 # Filter out /health requests from uvicorn access logs
 class EndpointFilter(logging.Filter):
@@ -163,11 +169,63 @@ def health() -> dict:
     return {"status": "ok"}
 
 
+def _verify_staff_upload(
+    brand: str, model: str, result: IngestResult, upload: ValidatedUpload, contents: bytes,
+) -> None:
+    """Verify the selected bytes after commit, then check that this upload is still selected."""
+    write = result.staff_write
+    if write is None:
+        raise HTTPException(status_code=500, detail="Stored file does not match the upload")
+
+    def check_selection() -> None:
+        selected = find_cached_document(brand, model)
+        if not selected or not selected.get("upload_id"):
+            raise HTTPException(status_code=500, detail="Upload stored but not served for this model")
+        if selected["upload_id"] != write.upload_id:
+            raise HTTPException(status_code=409, detail="Another upload for this model replaced this one")
+        if (
+            selected["id"] != result.id
+            or selected["file_sha256"] != upload.sha256
+            or selected["local_path"] != write.local_path
+            or result.sha256 != upload.sha256
+        ):
+            raise HTTPException(status_code=500, detail="Stored file does not match the upload")
+
+    damaged = False
+    try:
+        check_selection()
+        if not is_within_blob_root(write.local_path):
+            raise HTTPException(status_code=400, detail="Invalid path")
+        damaged = file_sha256(write.local_path) != upload.sha256
+        check_selection()
+        if damaged:
+            raise HTTPException(status_code=500, detail="Stored file does not match the upload")
+    except Exception:
+        restored = restore_previous_document(write)
+        # An identical re-upload can share its predecessor's hash path. In that case restoring
+        # the row alone would still leave the old manual pointing to a damaged or missing file.
+        if (
+            restored and damaged and write.previous and write.previous["local_path"] == write.local_path
+            and write.previous["file_sha256"] == upload.sha256
+        ):
+            publish_bytes(Path(write.local_path), contents)
+        raise
+
+
 @app.post("/ingest/{brand}/{model:path}")
 async def ingest_manual_upload(brand: str, model: str, request: Request, file: UploadFile = File(...)):
-    """Accept a PDF upload from the admin portal and insert it into the scraper's
-    SQLite database. The next GET /scrape/{brand}/{model} call will find it in
-    the cache and return it immediately — no web scraping needed.
+    """Accept a PDF upload from the admin portal and store it as the file for this
+    brand and model. The next GET /scrape/{brand}/{model} call returns it from the
+    cache — no web scraping needed.
+
+    A staff upload replaces a file already stored for the brand and model. Staff use
+    it to correct a manual the scraper got wrong, so keeping the old file and
+    answering "ok" (the behaviour before) left the wrong manual in service.
+
+    200 means this upload was the file served for the model at the last check this
+    handler makes, after everything was written. A later upload for the same model
+    replaces it in turn. Of two uploads racing for one model, the one that was already
+    replaced at that check gets 409.
 
     Auth: requires X-Homekeepr-Ingest header with the SCRAPER_INGEST_SECRET.
     This is separate from the general X-Homekeepr-Scraper secret.
@@ -209,6 +267,13 @@ async def ingest_manual_upload(brand: str, model: str, request: Request, file: U
     if not contents[:5].startswith(b'%PDF-'):
         raise HTTPException(status_code=400, detail="Invalid PDF file")
 
+    # Business rule: a replacement can displace a working manual, so every page of it must open.
+    # A cut-off or damaged file is refused before anything is stored.
+    pages = readable_page_count(contents)
+    if pages < 1:
+        raise HTTPException(status_code=400, detail="PDF has no readable pages")
+    upload = ValidatedUpload(hashlib.sha256(contents).hexdigest(), pages)
+
     # Write to temp file for the existing ingestion pipeline
     temp_dir = None
     try:
@@ -222,23 +287,26 @@ async def ingest_manual_upload(brand: str, model: str, request: Request, file: U
             "model_number": normalized_model,
             "doc_type": "owner",
             "title": f"{brand} {normalized_model} Owner's Manual (admin upload)",
-            "source_url": "admin_upload",
-            "file_url": "admin_upload",
+            "source_url": STAFF_UPLOAD_SOURCE,
+            "file_url": STAFF_UPLOAD_SOURCE,
             "local_path": temp_pdf_path,
+            "validated_upload": upload,
         }
 
-        ingest_result = validate_and_ingest_manual(result_dict)
+        try:
+            ingest_result = validate_and_ingest_manual(result_dict, replace_existing=True)
+        except StagedUploadMismatch as exc:
+            raise HTTPException(status_code=500, detail="Staged file does not match the upload") from exc
         if not ingest_result or not ingest_result.id:
             raise HTTPException(status_code=500, detail="Failed to ingest document")
 
-        # Verify the resolved storage path is under BLOB_ROOT (A03 defense in depth)
-        doc = fetch_document(ingest_result.id)
-        if doc and doc.get("local_path"):
-            if not is_within_blob_root(doc["local_path"]):
-                logger.error("Path traversal detected: %s is outside BLOB_ROOT", doc["local_path"])
-                raise HTTPException(status_code=400, detail="Invalid path")
+        _verify_staff_upload(brand, normalized_model, ingest_result, upload, contents)
 
-        logger.info(f"Admin ingest: brand={brand} model={normalized_model} doc_id={ingest_result.id}")
+        replaced_existing = ingest_result.previous_sha256 is not None
+        logger.info(
+            f"Admin ingest: brand={brand} model={normalized_model} doc_id={ingest_result.id} "
+            f"replaced_existing={replaced_existing}"
+        )
 
         return JSONResponse(content={
             "id": ingest_result.id,
@@ -246,6 +314,8 @@ async def ingest_manual_upload(brand: str, model: str, request: Request, file: U
             "pages": ingest_result.pages,
             "size_bytes": ingest_result.size_bytes,
             "english_present": ingest_result.english_present,
+            "replaced_existing": replaced_existing,
+            "previous_sha256": ingest_result.previous_sha256,
         })
 
     finally:
@@ -340,18 +410,9 @@ def get_document_text(doc_id: int):
 
 
 def _get_cached_local_path(brand: str, normalized_model: str) -> Optional[str]:
-    from .db import get_db
-
-    doc = (
-        get_db()
-        .execute(
-            "SELECT id, local_path FROM documents WHERE brand = ? AND model_number = ? AND local_path IS NOT NULL LIMIT 1",
-            (brand, normalized_model),
-        )
-        .fetchone()
-    )
+    doc = find_cached_document(brand, normalized_model)
     if doc:
-        path = doc[1]
+        path = doc["local_path"]
         if path and is_within_blob_root(path):
             return path
         logger.error("Refusing cached path outside BLOB_ROOT: %s", path)
